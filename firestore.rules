@@ -1,0 +1,230 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Reusable Primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // ---- Validation Blueprints (synchronized with firebase-blueprint.json) ----
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'bio',
+          'avatarColor',
+          'photoURL',
+          'onboardingCompleted',
+          'roleFocus',
+          'defaultRunMode',
+          'preferredTheme',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'bio',
+          'avatarColor',
+          'photoURL',
+          'onboardingCompleted',
+          'roleFocus',
+          'defaultRunMode',
+          'preferredTheme',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.displayName is string
+        && data.displayName.size() >= 2
+        && data.displayName.size() <= 80
+        && data.bio is string
+        && data.bio.size() <= 240
+        && data.avatarColor is string
+        && data.avatarColor.size() == 7
+        && data.avatarColor.matches('^#[0-9a-fA-F]{6}$')
+        && data.photoURL is string
+        && data.photoURL.size() <= 512
+        && data.onboardingCompleted is bool
+        && data.roleFocus is string
+        && data.roleFocus.size() <= 40
+        && data.roleFocus in [
+          'software_engineering',
+          'fullstack_systems',
+          'devops_automation',
+          'research_prototyping'
+        ]
+        && data.defaultRunMode is string
+        && data.defaultRunMode.size() <= 20
+        && data.defaultRunMode in ['autonomous', 'plan_only']
+        && data.preferredTheme is string
+        && data.preferredTheme.size() <= 20
+        && data.preferredTheme in ['graphite', 'midnight', 'charcoal', 'porcelain']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMeta(data, userId, workspaceId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'name',
+          'defaultBranch',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'name',
+          'defaultBranch',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == workspaceId
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.defaultBranch is string
+        && data.defaultBranch.size() >= 1
+        && data.defaultBranch.size() <= 120
+        && data.notes is string
+        && data.notes.size() <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ---- Collection: /users/{userId} (Owner-Isolated PII & Preferences) ----
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update profile details
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'bio',
+            'avatarColor',
+            'photoURL',
+            'email',
+            'updatedAt'
+          ])
+          ||
+          // Action: Complete onboarding or update workspace preferences
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'onboardingCompleted',
+            'roleFocus',
+            'defaultRunMode',
+            'preferredTheme',
+            'bio',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+
+      // ---- Subcollection: /users/{userId}/workspaces/{workspaceId} ----
+      match /workspaces/{workspaceId} {
+        allow get: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(workspaceId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow list: if isSignedIn()
+          && isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(workspaceId)
+          && isOwner(userId)
+          && isValidWorkspaceMeta(incoming(), userId, workspaceId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(workspaceId)
+          && isOwner(userId)
+          && isValidWorkspaceMeta(incoming(), userId, workspaceId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'defaultBranch',
+            'notes',
+            'updatedAt'
+          ])
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(workspaceId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+  }
+}

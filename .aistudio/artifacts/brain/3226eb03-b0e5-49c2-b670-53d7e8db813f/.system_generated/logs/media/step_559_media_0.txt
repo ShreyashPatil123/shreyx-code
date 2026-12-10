@@ -1,0 +1,857 @@
+# SHREYX CODE — ACCOUNT, DEVICE CONNECTIONS, MCP, PLUGINS AND LIVE AGENT EXPERIENCE
+
+Act as a principal software architect, authentication engineer, developer-platform engineer, MCP specialist, plugin ecosystem architect and senior UI/UX designer.
+
+Extend the existing ShreyX Code application with a complete, production-ready identity, connections and extension system.
+
+The goal is to provide the same level of integration convenience and customization expected from leading agent platforms such as Antigravity, Codex, Claude Code and Manus, while maintaining ShreyX's own architecture and identity.
+
+Do not build mock interfaces or simulated connections. Every authentication flow, connection, integration, plugin installation, streaming event and file activity must work.
+
+## 1. Independent research before implementation
+
+Conduct fresh research for every feature before designing or implementing it.
+
+Do not rely exclusively on this prompt's recommendations.
+
+Study official documentation and current implementation approaches.
+
+Authentication:
+- https://supabase.com/docs/guides/auth
+- https://better-auth.com/docs
+- https://clerk.com/docs
+- https://www.rfc-editor.org/rfc/rfc8252
+
+GitHub:
+- https://docs.github.com/en/apps
+- https://docs.github.com/en/apps/oauth-apps
+- https://docs.github.com/en/apps/creating-github-apps
+- https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app
+
+MCP:
+- https://modelcontextprotocol.io/
+- https://registry.modelcontextprotocol.io/
+- https://github.com/modelcontextprotocol/registry
+- https://cheatsheetseries.owasp.org/cheatsheets/MCP_Security_Cheat_Sheet.html
+
+Plugins:
+- https://antigravity.google/docs/plugins
+- https://antigravity.google/docs/marketplace
+- https://code.claude.com/docs/en/plugins
+- https://developers.openai.com/plugins/
+- https://www.manus.im/features/connectors
+
+Study actual product interfaces, screenshots, documented APIs, authentication flows, manifests and security requirements.
+
+Compare alternatives and select an architecture suited to the existing ShreyX Code repository.
+
+Produce a concise technical research report, architecture decisions, integration contracts and implementation plan.
+
+Do not stop after research. Implement the features.
+
+## 2. ShreyX account authentication
+
+Implement a real account system with functioning registration, login, logout and session management.
+
+The system must use an actual authentication backend.
+
+First inspect the existing backend and determine whether the current authentication infrastructure can be extended.
+
+Evaluate Supabase Auth, Better Auth, Clerk and other appropriate solutions. Choose one based on the existing architecture, security, cost, maintainability and desktop compatibility.
+
+Required functionality:
+
+- Sign up.
+- Sign in.
+- Sign out.
+- Email verification.
+- Forgot password.
+- Password reset.
+- Session persistence.
+- Secure token refresh.
+- Remember me.
+- Account profile.
+- Change email.
+- Change password.
+- Revoke other sessions.
+- Delete account.
+- Clear error and loading states.
+- Offline/local mode where appropriate.
+
+Support email and password, magic links or OTP, and optional social authentication such as Google where suitable.
+
+Do not use the GitHub repository integration as the ShreyX account identity system.
+
+ShreyX account identity and GitHub repository authorization must remain completely independent.
+
+### Custom authentication UI
+
+Create a distinctive, aesthetically polished ShreyX Code authentication experience.
+
+Research premium desktop developer products and professional authentication interfaces before designing it.
+
+Create:
+- Welcome/sign-in screen.
+- Registration screen.
+- Email verification screen.
+- Password recovery screen.
+- Password reset screen.
+- Authentication success and error states.
+
+Design direction:
+- Match the current Graphite dark ShreyX Code theme.
+- Use the established typography and accent palette.
+- Create a distinctive ShreyX identity.
+- Use refined typography, spacing and form composition.
+- Include elegant transitions and subtle background motion.
+- Use restrained gradients and illumination only when they improve the design.
+- Avoid generic SaaS login templates.
+- Avoid unnecessary illustrations and animations.
+
+Animations should feel smooth and premium, with reduced-motion accessibility support.
+
+Keep forms intuitive and responsive.
+
+Authentication must actually work. Do not implement buttons that only change screens without connecting to the backend.
+
+## 3. Device-level GitHub integration
+
+This is a critical architectural requirement.
+
+GitHub connections must belong to the user's device, not to the currently authenticated ShreyX account.
+
+Example:
+
+1. User A signs into ShreyX.
+2. User connects GitHub account X.
+3. GitHub credentials are saved in the device's secure credential vault.
+4. User A logs out.
+5. User B signs into ShreyX on the same PC.
+6. ShreyX must recognize that GitHub account X is already connected.
+7. User B must not have to authenticate GitHub again.
+8. User B can use that device connection for authorized repository tasks, subject to the GitHub permissions and any configured device-sharing restrictions.
+
+The connection must survive:
+- ShreyX logout.
+- ShreyX account switching.
+- Application restart.
+- Application updates.
+- New ShreyX sessions.
+
+Use an explicit device-level connection scope and separate storage from account authentication.
+
+Provide a setting named "Available across ShreyX accounts on this device".
+
+This setting should be enabled by default when the user requests shared device access, with a clear explanation of the consequences.
+
+Keep credentials isolated by operating-system user profile. Never silently expose one OS user's GitHub tokens to another OS user.
+
+### Secure storage
+
+Use the appropriate operating-system credential system:
+
+- Windows Credential Manager or an appropriately protected Windows credential service.
+- macOS Keychain.
+- Linux Secret Service or an appropriately secured equivalent.
+
+If the application is web-based and cannot securely access these services, evaluate a local native companion/Bridge service or the existing native runtime.
+
+Never use localStorage, plaintext configuration files, repository files or ordinary application databases for raw GitHub credentials.
+
+GitHub authentication must remain local-device-scoped. Do not upload the device GitHub token to the ShreyX account backend.
+
+### GitHub authorization
+
+Research whether a GitHub App with user authorization and installation permissions is better suited than an OAuth App for this implementation.
+
+Prefer fine-grained GitHub App permissions and repository selection.
+
+Support official authorization flows, including device authorization where appropriate for desktop applications.
+
+Support token expiry and refresh where provided by GitHub.
+
+After connection, retrieve:
+- GitHub username.
+- Avatar.
+- Connected organizations.
+- Accessible repositories.
+- Repository permissions.
+- Installation status.
+- Connection health.
+
+Allow multiple GitHub identities on the device.
+
+Show which GitHub identity is being used for every repository operation.
+
+### Repository functionality
+
+The coding agent must be able to use authorized GitHub functionality in any applicable development task.
+
+Support:
+
+- Import and clone repositories.
+- Browse repositories.
+- Create repositories where authorized.
+- Create and delete branches.
+- Commit changes.
+- Push and pull.
+- Upload and update files.
+- Create and update repository contents.
+- Manage repository settings within granted permissions.
+- Create and update pull requests.
+- Review pull requests.
+- Read and manage issues.
+- Manage labels and milestones.
+- Inspect GitHub Actions.
+- Inspect CI failures.
+- Manage releases where authorized.
+- Inspect commit history.
+- Compare branches.
+- Sync local changes with remote repositories.
+- Create appropriate Git workspaces and checkpoints.
+
+Integrate with the existing Git execution engine rather than creating a separate unrelated implementation.
+
+Use GitHub API access for appropriate remote operations and real Git commands for local repository operations.
+
+Detect existing repository state and uncommitted user changes before performing modifications.
+
+Never silently overwrite user changes.
+
+Require explicit confirmation for destructive operations, force pushes, deleting repositories, releasing software, changing critical repository settings and other sensitive actions.
+
+Do not request broad GitHub permissions unnecessarily.
+
+If a required permission is missing, explain which permission is needed and request authorization.
+
+## 4. Central Connections Center
+
+Create a dedicated Connections section in ShreyX Code.
+
+It must be the central place to manage all external accounts, services, credentials and integrations.
+
+Organize it into:
+
+- Accounts.
+- GitHub.
+- MCP Servers.
+- Plugins.
+- Model Providers.
+- Other Connected Services.
+- Device Connections.
+
+Each connection should show:
+
+- Name.
+- Service logo.
+- Account identity.
+- Connection scope.
+- Authentication method.
+- Permissions.
+- Connection status.
+- Last successful connection.
+- Health status.
+- Disconnect and reconnect actions.
+
+Group related controls. Avoid cluttering the main coding composer with connection management buttons.
+
+Provide search, filters and an installed/available view.
+
+## 5. MCP server ecosystem
+
+Build a complete MCP connection manager.
+
+The application must support every standards-compliant MCP server that can be integrated through the implemented transport and authentication mechanisms, subject to compatibility and security validation.
+
+Do not restrict the application to a small hardcoded collection.
+
+### MCP discovery
+
+Integrate with the official MCP Registry:
+
+https://registry.modelcontextprotocol.io/
+
+Research additional maintained MCP catalogues and discovery sources.
+
+Implement:
+- Server discovery.
+- Search.
+- Categories.
+- Publisher information.
+- Versions.
+- Descriptions.
+- Transport metadata.
+- Authentication requirements.
+- Required environment variables.
+- Permissions.
+- Available tools.
+- Connection requirements.
+- Installation instructions.
+
+Use actual registry APIs and catalogue metadata wherever possible.
+
+Support pagination, version selection, catalogue updates and discontinued-server status.
+
+### MCP transports
+
+Support:
+- Local stdio.
+- Remote Streamable HTTP.
+- Backward compatibility for legacy transports where practical.
+
+Follow the current stable MCP specification.
+
+Support MCP authorization through the appropriate OAuth-based mechanism when the remote server provides it.
+
+### One-click MCP connection
+
+Create a one-click Connect flow.
+
+The process should be:
+
+1. User chooses an MCP server.
+2. ShreyX inspects its manifest and capabilities.
+3. ShreyX checks authentication requirements.
+4. ShreyX displays required permissions and execution details.
+5. If login is required, open the official authentication flow.
+6. If an API key is required, ask the user to supply it securely.
+7. Start or connect to the MCP server.
+8. Discover its available tools and resources.
+9. Test the connection.
+10. Register the tools with the agent.
+11. Display the connected state.
+
+Do not pretend every server supports automatic OAuth or credential provisioning.
+
+Where manual authentication is unavoidable, make the process straightforward.
+
+### Free and paid MCP access
+
+I want both free MCP services and paid services supported.
+
+Classify each connection accurately:
+
+- Free and open source.
+- Free hosted service.
+- Recurring free quota.
+- User's existing subscription.
+- Paid API usage.
+- Trial access.
+- Local self-hosted.
+- Unverified pricing.
+
+A free MCP server does not necessarily mean that its downstream API is free.
+
+Where the user owns a paid service subscription or credits, authenticate using the provider's official OAuth or API-key process and allow the MCP server to use that account's authorized entitlement.
+
+Display potential costs and usage conditions.
+
+Never silently incur charges or activate paid billing.
+
+Do not assume that installing an open-source MCP server gives free access to its commercial API.
+
+### Custom MCP
+
+Allow users to connect their own MCP servers through:
+
+- Server URL.
+- Local executable/command.
+- Arguments.
+- Environment variables.
+- Authentication headers.
+- OAuth.
+- JSON configuration import.
+- Existing supported MCP configuration files.
+
+Provide configuration validation, connection tests, error messages and tool inspection.
+
+Allow per-device, per-account and per-project connection scopes.
+
+### MCP security
+
+Treat MCP servers as untrusted extensions until validated.
+
+Implement:
+- Per-server credential storage.
+- Per-server tool permissions.
+- Least-privilege access.
+- Server provenance display.
+- Command inspection before local execution.
+- Process isolation where possible.
+- Tool schema inspection.
+- Audit logs.
+- Approval for sensitive actions.
+- Secret redaction.
+- Prompt injection defenses.
+- Tool poisoning detection where possible.
+- Server version and tool-definition integrity checks.
+- Reauthorization when permissions materially change.
+
+Never share OAuth tokens across unrelated MCP servers.
+
+Never install an MCP server automatically merely because an agent encountered a URL in a webpage or repository.
+
+Show the exact command and required permissions before running an untrusted local MCP server.
+
+## 6. Plugin and extension marketplace
+
+Build a first-class ShreyX Plugins marketplace.
+
+Study the plugin systems of:
+- Antigravity.
+- Claude Code.
+- Codex.
+- Manus.
+- Other relevant coding agents.
+
+Provide a unified plugin experience without assuming that proprietary formats are identical.
+
+### Plugin capabilities
+
+Support plugins containing combinations of:
+
+- Skills.
+- Custom agents.
+- Subagents.
+- MCP servers.
+- Commands and slash commands.
+- Rules and project instructions.
+- Lifecycle hooks.
+- Workflow definitions.
+- Configuration.
+- Assets.
+- Optional custom UI components.
+
+### Plugin sources
+
+Support:
+- ShreyX curated marketplace.
+- Official public plugin catalogues where integration is permitted.
+- Antigravity plugin marketplace.
+- Claude Code plugin marketplaces.
+- Codex-compatible plugin marketplaces.
+- GitHub-hosted plugin repositories.
+- Local plugin directories.
+- Plugin archives.
+- Custom plugin manifests.
+
+Research and build compatibility adapters for the native plugin formats of the reference agents.
+
+Support import where their documented formats permit it. Clearly indicate unsupported features instead of pretending that every plugin is portable.
+
+Create a ShreyX-native plugin manifest that can represent the common capabilities without destroying provider-specific metadata.
+
+### Plugin marketplace UI
+
+Organize into:
+
+- Discover.
+- Installed.
+- Updates.
+- Custom Sources.
+- My Plugins.
+
+Provide search, categories, descriptions, screenshots where available, publisher, version, compatibility, permissions, dependencies and installation requirements.
+
+Each plugin should have an individual details page.
+
+Provide one-click installation where prerequisites are satisfied.
+
+If a plugin needs external authentication, request the appropriate connection.
+
+Allow:
+- Install.
+- Uninstall.
+- Enable.
+- Disable.
+- Update.
+- Roll back.
+- Configure.
+- View permissions.
+- Inspect bundled MCP servers.
+- Inspect skills and agents.
+- View installation logs.
+
+### Plugin security
+
+Plugins can execute code, run hooks, start local services and access project information.
+
+Implement:
+- Package integrity checks.
+- Publisher and source identification.
+- Dependency inspection.
+- Version pinning.
+- Permission declaration.
+- Installation approval.
+- Sandboxed execution where supported.
+- Restricted filesystem and network access.
+- Hook execution approval.
+- Removal and rollback.
+- Plugin activity logs.
+
+Never run untrusted plugin scripts with unrestricted access to the host machine.
+
+Do not silently execute plugin hooks during installation.
+
+The user must understand what a plugin can access before approving it.
+
+## 7. Live working / thinking summary block
+
+Improve the current agent conversation interface with a collapsible live progress block.
+
+Use a clear label such as "Working", "Approach" or "Agent progress".
+
+It should stream concise user-facing progress summaries as the task runs.
+
+Display:
+- Current task understanding.
+- Active implementation plan.
+- Current progress.
+- Important decisions and short explanations.
+- Current subagent activity.
+- Tool operations.
+- Errors and recovery.
+- Verification progress.
+- Next actions.
+
+The block should update continuously rather than appearing only after the task is complete.
+
+Allow the user to collapse or expand it.
+
+Important: Do not expose or reproduce private hidden chain-of-thought or raw internal model reasoning. Show concise, safe progress summaries, task plans and actual execution events instead.
+
+Do not fabricate intermediate reasoning or progress. All progress must be grounded in the actual agent state and execution events.
+
+## 8. Streaming final answers
+
+Implement real-time streaming of the final assistant response.
+
+The final answer must appear progressively as the model generates it.
+
+Requirements:
+- Stream token or text deltas.
+- Maintain correct message ordering.
+- Support incremental Markdown rendering.
+- Avoid flickering and layout jumps.
+- Show a clear streaming state.
+- Support Stop generation.
+- Support retry.
+- Preserve completed partial output if interrupted.
+- Support reconnecting to long-running sessions.
+- Persist final messages correctly.
+- Handle provider errors without losing received content.
+
+Create a normalized streaming interface for all supported model providers.
+
+Use an appropriate event streaming transport, such as SSE or WebSockets, depending on the existing architecture.
+
+If a model does not support token streaming, use a clear fallback. Never claim that true token streaming is enabled when the provider only returns completed responses.
+
+Keep the live progress block and final answer as separate UI components and event streams.
+
+## 9. Live file, code and tool activity
+
+Implement a real-time activity interface inspired by Antigravity's file-operation visibility.
+
+Whenever the agent interacts with a file, show an activity event.
+
+Examples:
+
+- Reading `src/main.rs`.
+- Analyzing `App.tsx`.
+- Editing `components/Sidebar.tsx`.
+- Creating `auth_service.rs`.
+- Updating `package.json`.
+- Running tests in `tests/`.
+- Reviewing `Cargo.toml`.
+
+Each event should show:
+
+- Correct file or technology logo.
+- Filename.
+- Relative path.
+- Language or file type.
+- Actual operation.
+- Current status.
+- Responsible agent.
+- Timestamp where appropriate.
+
+Use appropriate developer icon libraries such as Devicon or Simple Icons where available. Use consistent fallback icons for unknown formats.
+
+Distinguish:
+- Reading.
+- Analyzing.
+- Searching.
+- Editing.
+- Creating.
+- Deleting.
+- Formatting.
+- Testing.
+- Reviewing.
+- Completed.
+- Failed.
+
+Display live status changes.
+
+Allow users to click an event to open the corresponding file or diff.
+
+Group related file events by agent, task or execution stage.
+
+Provide expandable details rather than showing every technical detail permanently.
+
+The activity system must consume actual events from the tool and workspace execution engine.
+
+Never show a file as edited if no edit occurred.
+
+Ensure deleted files and failed writes are represented accurately.
+
+## 10. Additional features I recommend
+
+Implement these where appropriate without overcomplicating the initial release.
+
+### Device manager
+Show connected devices and their capabilities. Manage local integrations, device identity and persistent connections.
+
+### Permission center
+A centralized place to review which accounts, providers, plugins, MCP servers and agents have access to which resources.
+
+### Connection audit log
+Record connection, disconnection, authorization, token refresh, plugin installation and external tool activity.
+
+### Account/device separation
+Clearly distinguish account-specific cloud data from device-specific credentials, settings and local projects.
+
+### Multi-account support
+Allow switching ShreyX identities without disrupting the machine's local workspace or device-level connections.
+
+### Connection health monitor
+Detect expired credentials, revoked permissions, unreachable servers, incompatible versions and rate-limit failures.
+
+### Configuration backup
+Allow export and import of non-secret settings, provider configurations, plugin lists, MCP definitions and workspace preferences. Secrets must require secure reauthorization or an encrypted, explicitly protected backup.
+
+### Offline support
+Preserve local projects, local inference, local sessions and device-level integrations when ShreyX account authentication or internet connectivity is unavailable. Clearly indicate unavailable cloud features.
+
+## 11. UI/UX requirements
+
+Preserve the existing premium ShreyX Code design direction.
+
+Do not create a separate generic administration dashboard for connections.
+
+Build all new functionality as part of the existing application.
+
+Use logical grouping and progressive disclosure.
+
+The sidebar should have a simple entry for Connections, with distinct subsections for Accounts, GitHub, MCP and Plugins.
+
+Use:
+- Compact navigation.
+- Clean settings pages.
+- Searchable catalogues.
+- Consistent provider logos.
+- Clear connection indicators.
+- Grouped action menus.
+- Contextual popovers.
+- Reusable cards only where useful.
+- Accessible forms.
+- Responsive layouts.
+
+Do not flood the screen with buttons or dropdowns.
+
+For the authentication experience, create a separate, carefully art-directed screen consistent with the Graphite ShreyX theme.
+
+For MCP and plugin marketplaces, use a discovery-and-details layout similar to established developer extension marketplaces.
+
+## 12. Architecture and data boundaries
+
+Inspect the existing codebase and choose a clean architecture based on the current framework.
+
+Keep these concerns separated:
+
+- ShreyX Account Authentication.
+- Device Identity.
+- Device Credential Vault.
+- GitHub Integration.
+- MCP Registry and Client.
+- MCP Authorization.
+- Plugin Registry and Installer.
+- Plugin Runtime.
+- Event and Streaming Engine.
+- File Activity Engine.
+- Audit Log.
+- Connection Health Service.
+
+Define explicit scopes for information:
+
+ACCOUNT-SCOPED:
+Account profile, cloud sessions, account-specific preferences and cloud data.
+
+DEVICE-SCOPED:
+GitHub credentials as requested, device identity, local system connections, local projects and machine-specific settings.
+
+PROJECT-SCOPED:
+Repository mapping, project rules, project MCP configuration, skills and plugins.
+
+SESSION-SCOPED:
+Active agent activity, task state, temporary permissions and execution traces.
+
+Do not mix these data scopes.
+
+Signing out must revoke or clear account authentication without accidentally deleting device credentials or local workspaces.
+
+Deleting a ShreyX account must not automatically delete or revoke external GitHub accounts unless the user explicitly requests that separate action.
+
+Use appropriate database ownership and row-level authorization for account-scoped cloud data.
+
+## 13. Testing requirements
+
+Create real integration tests and end-to-end tests.
+
+Authentication:
+- Registration.
+- Login.
+- Logout.
+- Session restoration.
+- Password recovery.
+- Token refresh.
+- Account switching.
+- Account isolation.
+
+GitHub:
+- Authentication.
+- Device-scoped persistence.
+- ShreyX account switching without reauthentication.
+- Multiple GitHub accounts.
+- Repository selection.
+- Clone and push.
+- File upload and update.
+- Pull request operations.
+- Permission denial.
+- Token expiration and refresh.
+- Destructive operation approval.
+
+MCP:
+- Registry discovery.
+- Local stdio connection.
+- Remote Streamable HTTP connection.
+- OAuth connection.
+- API-key connection.
+- Custom configuration.
+- Tool discovery.
+- Tool execution.
+- Credential isolation.
+- Server failure recovery.
+- Permission enforcement.
+
+Plugins:
+- Marketplace discovery.
+- Local installation.
+- Git installation.
+- Manifest validation.
+- Dependency handling.
+- Enable and disable.
+- Updates.
+- Removal.
+- Hook approval.
+- Security checks.
+- Compatibility detection.
+
+Streaming:
+- Progress event streaming.
+- Final answer streaming.
+- Interrupted generation.
+- Reconnection.
+- Event ordering.
+- Partial-output preservation.
+
+File activity:
+- Correct filename and path.
+- Correct language icon.
+- Correct operation.
+- Correct execution status.
+- Accurate diff linkage.
+
+No fake authentication, mocked successful integrations or fabricated provider data may be used to claim completion.
+
+## 14. Implementation strategy
+
+Do not implement everything in one uncontrolled pass.
+
+Phase 1: Architecture and authentication.
+- Audit the repository.
+- Research and select the authentication solution.
+- Build real login and registration.
+- Implement session management.
+- Design the authentication interface.
+- Define account and device identity separation.
+
+Phase 2: Device connections and GitHub.
+- Implement secure device credential storage.
+- Build GitHub authorization.
+- Keep GitHub independent from ShreyX login.
+- Add repository discovery and management.
+- Integrate all appropriate GitHub operations with agent tasks.
+
+Phase 3: MCP ecosystem.
+- Integrate the official registry.
+- Implement server discovery.
+- Implement local and remote transports.
+- Implement authentication.
+- Build custom MCP connections.
+- Implement connection security and tool permissions.
+
+Phase 4: Plugins.
+- Build plugin manifests and adapters.
+- Integrate supported marketplaces.
+- Add local/Git installation.
+- Build the plugin manager.
+- Implement permission reviews and safe execution.
+
+Phase 5: Live agent experience.
+- Implement the collapsible progress block.
+- Implement real final-response streaming.
+- Implement live file activity.
+- Add language-specific icons and operation statuses.
+- Connect all events to real agent execution.
+
+Phase 6: Consolidation.
+- Build Connections Center.
+- Build Permission Center.
+- Add health monitoring and audit logs.
+- Verify offline and multi-account behavior.
+- Perform complete security, visual and functional testing.
+
+Use parallel agents for independent research, adapter implementation, UI work and testing where beneficial. Avoid conflicting repository modifications.
+
+At each phase, retain a working application and write persistent progress documentation.
+
+## 15. Final acceptance criteria
+
+The implementation is not complete until all of these are demonstrated:
+
+1. A user can create a ShreyX account and genuinely log in and log out.
+2. Login and signup screens are custom-designed, aesthetic and animated.
+3. GitHub connection persists at device scope independently of ShreyX account login.
+4. Switching ShreyX accounts on the same OS user profile does not require reconnecting GitHub.
+5. Authorized repository tasks work end to end.
+6. MCP servers can be discovered, installed and connected.
+7. Custom MCP servers can be configured and tested.
+8. Paid MCP services can use the user's authorized account or credits, with clear billing safeguards.
+9. Plugins can be discovered, installed, enabled, disabled and removed.
+10. Documented plugin formats are supported through compatibility adapters where possible.
+11. Agent progress is streamed into a collapsible user-facing work summary.
+12. Final assistant answers stream progressively.
+13. Real file operations appear with appropriate language logos and statuses.
+14. Account, device, project and session data remain correctly separated.
+15. Security controls and integration tests pass.
+
+At the end, report exactly what was implemented, which integrations were actually tested, which require external developer credentials, and what remains incomplete.
+
+Do not claim functionality that has not been demonstrated.
+
+FINAL GOAL:
+
+Turn ShreyX Code into a complete, extensible autonomous coding platform with real account authentication, persistent device-level GitHub access, an extensive MCP ecosystem, a flexible plugin marketplace, live agent progress, streaming responses and transparent file activity.
+
+Make the experience as convenient as the best modern coding agents, while preserving ShreyX's independence, security, flexibility and identity.

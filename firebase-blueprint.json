@@ -1,0 +1,175 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Persistent ShreyX Code account profile, onboarding state, and workspace preferences stored strictly under the authenticated owner's UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified account email address (PII, owner-only).",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name shown in the ShreyX Code workspace.",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "bio": {
+          "type": "string",
+          "description": "Optional engineering role or bio summary.",
+          "maxLength": 240
+        },
+        "avatarColor": {
+          "type": "string",
+          "description": "Hex color for fallback avatar.",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional profile avatar URL from the identity provider.",
+          "maxLength": 512
+        },
+        "onboardingCompleted": {
+          "type": "boolean",
+          "description": "Whether the user has completed initial ShreyX Code onboarding."
+        },
+        "roleFocus": {
+          "type": "string",
+          "enum": [
+            "software_engineering",
+            "fullstack_systems",
+            "devops_automation",
+            "research_prototyping"
+          ],
+          "description": "Primary engineering focus selected during onboarding."
+        },
+        "defaultRunMode": {
+          "type": "string",
+          "enum": [
+            "autonomous",
+            "plan_only"
+          ],
+          "description": "Preferred default agent execution mode."
+        },
+        "preferredTheme": {
+          "type": "string",
+          "enum": [
+            "graphite",
+            "midnight",
+            "charcoal",
+            "porcelain"
+          ],
+          "description": "Preferred UI color theme."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the account profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest profile update."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "bio",
+        "avatarColor",
+        "photoURL",
+        "onboardingCompleted",
+        "roleFocus",
+        "defaultRunMode",
+        "preferredTheme",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceMeta": {
+      "title": "WorkspaceMeta",
+      "description": "Owner-scoped persistent workspace configuration synced across container restarts and devices.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Workspace identifier matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Workspace display name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "defaultBranch": {
+          "type": "string",
+          "description": "Default Git branch for this workspace.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional workspace notes.",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the workspace entry was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "defaultBranch",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Owner-isolated persistent ShreyX account profile, onboarding status, and workspace preferences."
+    },
+    "/users/{userId}/workspaces/{workspaceId}": {
+      "schema": {
+        "$ref": "#/entities/WorkspaceMeta"
+      },
+      "description": "Owner-isolated persistent workspace metadata records beneath a verified user profile."
+    }
+  }
+}

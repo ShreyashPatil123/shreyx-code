@@ -1,0 +1,6 @@
+{
+  "name": "ShreyX Code",
+  "description": "Independent, model-agnostic autonomous AI software engineering platform with universal model management, dynamic multi-agent orchestration, sandboxed execution, persistent sessions, and independent verification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

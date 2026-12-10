@@ -1,0 +1,325 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ==========================================================================
+   ShreyX Code — Multi-Theme Desktop Design System
+   Sampled from commercial desktop agent references:
+   1. Graphite Dark  (default — Codex neutral graphite)
+   2. Midnight Dark  (Antigravity deep cool charcoal)
+   3. Warm Charcoal  (Claude Code warm obsidian + restrained clay accent)
+   4. Porcelain Light (Manus matte porcelain studio)
+   ========================================================================== */
+
+:root,
+:root[data-theme="graphite"] {
+  color-scheme: dark;
+
+  --sx-canvas: #111113;
+  --sx-sidebar: #161618;
+  --sx-panel: #151517;
+  --sx-raised: #1c1c1f;
+  --sx-hover: #242428;
+  --sx-active: #222227;
+  --sx-code-bg: #0d0d0f;
+
+  --sx-border-subtle: #26262a;
+  --sx-border-strong: #37373e;
+
+  --sx-text-primary: #f3f3f5;
+  --sx-text-secondary: #a6a6ae;
+  --sx-text-muted: #71717a;
+
+  /* Crisp neutral high-contrast CTA (Codex aesthetic) */
+  --sx-accent: #ededef;
+  --sx-accent-hover: #ffffff;
+  --sx-accent-ink: #111113;
+  --sx-accent-surface: #25252b;
+  --sx-accent-text: #f3f3f5;
+
+  --sx-success: #4ade80;
+  --sx-success-surface: rgba(74, 222, 128, 0.11);
+  --sx-warning: #fbbf24;
+  --sx-warning-surface: rgba(251, 191, 36, 0.11);
+  --sx-danger: #f87171;
+  --sx-danger-surface: rgba(248, 113, 113, 0.11);
+  --sx-info: #93c5fd;
+  --sx-info-surface: rgba(147, 197, 253, 0.11);
+
+  --sx-diff-add-bg: rgba(74, 222, 128, 0.11);
+  --sx-diff-add-gutter: rgba(74, 222, 128, 0.18);
+  --sx-diff-del-bg: rgba(248, 113, 113, 0.11);
+  --sx-diff-del-gutter: rgba(248, 113, 113, 0.18);
+
+  --sx-radius-xs: 5px;
+  --sx-radius-sm: 7px;
+  --sx-radius-md: 10px;
+  --sx-radius-lg: 14px;
+  --sx-radius-xl: 18px;
+
+  --sx-shadow-composer: 0 8px 30px rgba(0, 0, 0, 0.42), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --sx-shadow-floating: 0 18px 48px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  --sx-shadow-raised: 0 2px 8px rgba(0, 0, 0, 0.25);
+
+  --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Compatibility aliases */
+  --sx-surface: var(--sx-panel);
+  --sx-surface-subtle: var(--sx-raised);
+  --sx-surface-hover: var(--sx-hover);
+  --sx-border: var(--sx-border-subtle);
+  --sx-ink: var(--sx-text-primary);
+  --sx-ink-secondary: var(--sx-text-secondary);
+  --sx-ink-muted: var(--sx-text-muted);
+}
+
+:root[data-theme="midnight"] {
+  color-scheme: dark;
+
+  --sx-canvas: #121417;
+  --sx-sidebar: #16191d;
+  --sx-panel: #15181c;
+  --sx-raised: #1c2026;
+  --sx-hover: #242931;
+  --sx-active: #212730;
+  --sx-code-bg: #0e1013;
+
+  --sx-border-subtle: #272d35;
+  --sx-border-strong: #39424e;
+
+  --sx-text-primary: #f0f2f5;
+  --sx-text-secondary: #a2aab6;
+  --sx-text-muted: #707987;
+
+  --sx-accent: #e5ebf3;
+  --sx-accent-hover: #ffffff;
+  --sx-accent-ink: #121417;
+  --sx-accent-surface: #222a35;
+  --sx-accent-text: #8ab4f8;
+
+  --sx-success: #52d1a0;
+  --sx-success-surface: rgba(82, 209, 160, 0.11);
+  --sx-warning: #e8b86d;
+  --sx-warning-surface: rgba(232, 184, 109, 0.11);
+  --sx-danger: #ec7c87;
+  --sx-danger-surface: rgba(236, 124, 135, 0.11);
+  --sx-info: #8ab4f8;
+  --sx-info-surface: rgba(138, 180, 248, 0.11);
+
+  --sx-diff-add-bg: rgba(82, 209, 160, 0.11);
+  --sx-diff-add-gutter: rgba(82, 209, 160, 0.18);
+  --sx-diff-del-bg: rgba(236, 124, 135, 0.11);
+  --sx-diff-del-gutter: rgba(236, 124, 135, 0.18);
+
+  --sx-shadow-composer: 0 8px 30px rgba(0, 0, 0, 0.44);
+  --sx-shadow-floating: 0 18px 48px rgba(0, 0, 0, 0.6);
+  --sx-shadow-raised: 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+:root[data-theme="charcoal"] {
+  color-scheme: dark;
+
+  --sx-canvas: #171615;
+  --sx-sidebar: #1d1c1a;
+  --sx-panel: #1b1a18;
+  --sx-raised: #242220;
+  --sx-hover: #2d2b28;
+  --sx-active: #2c2824;
+  --sx-code-bg: #121110;
+
+  --sx-border-subtle: #2f2d29;
+  --sx-border-strong: #44403a;
+
+  --sx-text-primary: #f2efe9;
+  --sx-text-secondary: #b4aea3;
+  --sx-text-muted: #827b70;
+
+  /* Restrained warm clay accent inspired by Claude Code */
+  --sx-accent: #d98a63;
+  --sx-accent-hover: #e59a75;
+  --sx-accent-ink: #171615;
+  --sx-accent-surface: rgba(217, 138, 99, 0.14);
+  --sx-accent-text: #e8a17d;
+
+  --sx-success: #5ec992;
+  --sx-success-surface: rgba(94, 201, 146, 0.12);
+  --sx-warning: #e5b567;
+  --sx-warning-surface: rgba(229, 181, 103, 0.12);
+  --sx-danger: #e47c78;
+  --sx-danger-surface: rgba(228, 124, 120, 0.12);
+  --sx-info: #8bb8dc;
+  --sx-info-surface: rgba(139, 184, 220, 0.12);
+
+  --sx-diff-add-bg: rgba(94, 201, 146, 0.11);
+  --sx-diff-add-gutter: rgba(94, 201, 146, 0.18);
+  --sx-diff-del-bg: rgba(228, 124, 120, 0.11);
+  --sx-diff-del-gutter: rgba(228, 124, 120, 0.18);
+
+  --sx-shadow-composer: 0 8px 30px rgba(0, 0, 0, 0.45);
+  --sx-shadow-floating: 0 18px 48px rgba(0, 0, 0, 0.62);
+  --sx-shadow-raised: 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+:root[data-theme="porcelain"] {
+  color-scheme: light;
+
+  --sx-canvas: #f9f9f8;
+  --sx-sidebar: #f2f2ef;
+  --sx-panel: #f6f6f4;
+  --sx-raised: #ffffff;
+  --sx-hover: #eaeae5;
+  --sx-active: #e7e7e2;
+  --sx-code-bg: #f3f3f0;
+
+  --sx-border-subtle: #e4e4df;
+  --sx-border-strong: #cecec7;
+
+  --sx-text-primary: #181817;
+  --sx-text-secondary: #565652;
+  --sx-text-muted: #7b7b75;
+
+  /* Crisp dark-ink primary CTA (Manus & Antigravity Light aesthetic) */
+  --sx-accent: #181817;
+  --sx-accent-hover: #2f2f2d;
+  --sx-accent-ink: #ffffff;
+  --sx-accent-surface: #eaeae5;
+  --sx-accent-text: #181817;
+
+  --sx-success: #16804b;
+  --sx-success-surface: rgba(22, 128, 75, 0.09);
+  --sx-warning: #b4690e;
+  --sx-warning-surface: rgba(180, 105, 14, 0.10);
+  --sx-danger: #c6373b;
+  --sx-danger-surface: rgba(198, 55, 59, 0.09);
+  --sx-info: #2563eb;
+  --sx-info-surface: rgba(37, 99, 235, 0.09);
+
+  --sx-diff-add-bg: rgba(22, 128, 75, 0.09);
+  --sx-diff-add-gutter: rgba(22, 128, 75, 0.16);
+  --sx-diff-del-bg: rgba(198, 55, 59, 0.09);
+  --sx-diff-del-gutter: rgba(198, 55, 59, 0.16);
+
+  --sx-shadow-composer: 0 6px 24px rgba(18, 18, 16, 0.06), 0 1px 2px rgba(18, 18, 16, 0.04);
+  --sx-shadow-floating: 0 14px 36px rgba(18, 18, 16, 0.12), 0 1px 3px rgba(18, 18, 16, 0.06);
+  --sx-shadow-raised: 0 1px 3px rgba(18, 18, 16, 0.05);
+}
+
+@layer base {
+  body {
+    --sx-cta-bg: var(--sx-accent);
+    --sx-cta-fg: var(--sx-accent-ink);
+    --sx-surface: var(--sx-raised);
+    --sx-surface-subtle: var(--sx-raised);
+    --sx-surface-hover: var(--sx-hover);
+    --sx-border: var(--sx-border-subtle);
+    --sx-ink: var(--sx-text-primary);
+    --sx-ink-secondary: var(--sx-text-secondary);
+    --sx-ink-muted: var(--sx-text-muted);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--sx-canvas);
+    color: var(--sx-text-primary);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  }
+
+  code,
+  pre,
+  kbd,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--sx-accent-text);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background-color: var(--sx-accent-surface);
+    color: var(--sx-text-primary);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Minimal, low-glare desktop scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--sx-border-subtle);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--sx-border-strong);
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes sxFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes sxIndeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
