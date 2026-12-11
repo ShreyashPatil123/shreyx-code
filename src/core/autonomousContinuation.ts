@@ -114,6 +114,9 @@ export function evaluateAutonomousContinuation(
       `You are running in Autonomous mode toward the user's full objective ("${originalObjective.slice(0, 220)}").`,
       'Do NOT stop after creating one or two files and do NOT ask the user "which part would you like next?".',
       'Keep implementing the remaining required modules end-to-end right now.',
+      pendingSteps.length >= 2
+        ? 'Since multiple independent plan steps/subsystems remain, prefer calling `delegate_subtasks` with 2-3 disjoint workers (e.g., backend vs. frontend/tests) to make parallel progress faster instead of working sequentially.'
+        : null,
       'To work faster and stay within per-minute token limits, batch 3-6 independent write_file calls in a single turn whenever scaffolding related files.',
       'After implementing the core modules, run real build/test verification commands and only stop once the requested scope is complete and verified (or call ask_user_questions ONLY if genuinely blocked by an ambiguous requirement).',
       planHint,

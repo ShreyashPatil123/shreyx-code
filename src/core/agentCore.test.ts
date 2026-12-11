@@ -6,7 +6,9 @@ import path from 'node:path';
 import { ShreyXDatabase } from './db';
 import { ProviderRegistry } from './providers/registry';
 import { ToolEngine } from './toolEngine';
-import { AgentCore } from './agentCore';
+import { AgentCore, type AgentEvent } from './agentCore';
+import { SubagentOrchestrator } from './orchestrator';
+import { groupMessagesIntoTurns } from '../utils/antigravityTimeline';
 
 test('AgentCore executes plan, real file tools, loop guardrails, and approval gating end-to-end', async () => {
   const db = new ShreyXDatabase(':memory:');
@@ -720,6 +722,705 @@ test('AgentCore Retry resumes from exact checkpoint without duplicating prompt a
 
     const userMsgsAfterRetry = db.listMessages(session.id).filter((m) => m.role === 'user');
     assert.equal(userMsgsAfterRetry.length, 1, 'Retry must NOT duplicate the original user prompt in session history');
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveApproval auto-resumes silently in background without adding a Permission granted user chat bubble', async () => {
+  const db = new ShreyXDatabase(':memory:');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shreyx-approval-silent-'));
+  try {
+    const localProvider = db.createProvider({
+      name: 'Local Runtime',
+      vendor: 'Ollama',
+      protocol: 'ollama',
+      locality: 'local',
+      baseUrl: 'http://127.0.0.1:11434',
+      apiKeyEnvVar: null,
+      enabled: true,
+    });
+    db.upsertModel({
+      id: 'mdl_silent_local',
+      providerId: localProvider.id,
+      modelId: 'local-coder',
+      displayName: 'Local Coder',
+      capabilities: {
+        toolCalling: true,
+        structuredOutput: true,
+        streaming: true,
+        vision: false,
+        reasoning: false,
+        parallelToolCalls: true,
+        contextLength: 65536,
+      },
+      costPer1kInputUsd: 0,
+      costPer1kOutputUsd: 0,
+      avgLatencyMs: 250,
+      codingScore: 86,
+      toolReliability: 90,
+      isManual: true,
+      enabled: true,
+    });
+    const project = db.createProject({ name: 'silent-approval-repo', rootPath: tmpDir });
+    const session = db.createSession({
+      projectId: project.id,
+      title: 'Silent Approval Test',
+      permissionMode: 'default',
+      routingMode: 'local-only',
+    });
+    const toolEngine = new ToolEngine();
+    const registry = new ProviderRegistry(db);
+    let phaseCall = 0;
+    let resumeSawApprovedOutput = false;
+
+    const agent = new AgentCore(db, registry, toolEngine, async (req) => {
+      phaseCall++;
+      if (phaseCall === 1) {
+        return {
+          text: 'Running check command',
+          toolCalls: [{ id: 'tc_cmd', name: 'run_command', arguments: { command: 'node --version' } }],
+          inputTokens: 90,
+          outputTokens: 30,
+          latencyMs: 120,
+          finishReason: 'tool_calls',
+        };
+      }
+      resumeSawApprovedOutput = req.messages.some(
+        (m) => m.content.includes('Permission granted.') && /v\d+\.\d+/i.test(m.content)
+      );
+      return {
+        text: 'Verified Node runtime and completed.',
+        toolCalls: [],
+        inputTokens: 110,
+        outputTokens: 25,
+        latencyMs: 110,
+        finishReason: 'stop',
+      };
+    });
+
+    const first = await agent.runTurn(session.id, 'Check node version and finish', { permissionMode: 'default' });
+    assert.equal(first.status, 'awaiting_approval');
+
+    const pending = db.listApprovals(session.id).filter((a) => a.status === 'pending');
+    assert.equal(pending.length, 1);
+
+    await agent.resolveApproval(pending[0].id, 'approved', undefined, { autoResume: true });
+    // Wait briefly for detached background resume turn to complete
+    for (let i = 0; i < 40; i++) {
+      if (!agent.isRunning(session.id) && db.getSession(session.id)?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    assert.equal(resumeSawApprovedOutput, true, 'Model must still receive approval & live command output in memory');
+    const msgs = db.listMessages(session.id);
+    const userMsgs = msgs.filter((m) => m.role === 'user');
+    assert.equal(userMsgs.length, 1, 'No Permission granted chat bubble should be persisted as role=user');
+    assert.equal(msgs.some((m) => m.role === 'tool' && m.toolName === 'run_command' && m.toolSuccess === true), true);
+
+    // Also verify groupMessagesIntoTurns filters legacy synthetic Permission granted bubbles cleanly
+    const turnsWithLegacy = groupMessagesIntoTurns([
+      ...msgs,
+      {
+        id: 'legacy_perm',
+        sessionId: session.id,
+        role: 'user',
+        agentRole: 'orchestrator',
+        phase: 'understand',
+        content: 'Permission granted. "Execute command: npm test" ran (succeeded). Continue completing the task based on the tool result above.',
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    assert.equal(turnsWithLegacy.length, 1, 'Legacy synthetic Permission granted message must not create a chat bubble');
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AgentCore parallelizes read_files/cwd commands, caches duplicate reads, delegates parallel subagents & merges reports', async () => {
+  const db = new ShreyXDatabase(':memory:');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shreyx-subagents-test-'));
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'apps', 'backend'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'apps', 'frontend'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'apps', 'backend', 'spec.txt'), 'API v1 contract\n'.repeat(10), 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'apps', 'frontend', 'ui.txt'), 'UI layout spec\n', 'utf8');
+
+    const localProvider = db.createProvider({
+      name: 'Local Runtime',
+      vendor: 'Ollama',
+      protocol: 'ollama',
+      locality: 'local',
+      baseUrl: 'http://127.0.0.1:11434',
+      apiKeyEnvVar: null,
+      enabled: true,
+    });
+    db.upsertModel({
+      id: 'mdl_fast_local',
+      providerId: localProvider.id,
+      modelId: 'local-coder',
+      displayName: 'Local Coder',
+      capabilities: {
+        toolCalling: true,
+        structuredOutput: true,
+        streaming: true,
+        vision: false,
+        reasoning: false,
+        parallelToolCalls: true,
+        contextLength: 65536,
+      },
+      costPer1kInputUsd: 0,
+      costPer1kOutputUsd: 0,
+      avgLatencyMs: 200,
+      codingScore: 90,
+      toolReliability: 92,
+      isManual: true,
+      enabled: true,
+    });
+
+    const project = db.createProject({ name: 'monorepo-speed-test', rootPath: tmpDir });
+    const session = db.createSession({
+      projectId: project.id,
+      title: 'Parallel Subagent & Speed Test',
+      permissionMode: 'auto',
+      routingMode: 'local-only',
+    });
+
+    const registry = new ProviderRegistry(db);
+    // Stub registry.complete for subagent workers spawned by SubagentOrchestrator
+    let workerCallIdx = 0;
+    registry.complete = async (req) => {
+      workerCallIdx++;
+      const isBackend = req.messages.some((m) => m.content.includes('Backend API'));
+      if (req.messages.length === 1) {
+        return {
+          text: isBackend ? 'Writing backend route file.' : 'Writing frontend page file.',
+          toolCalls: [
+            {
+              id: `sub_tc_${workerCallIdx}`,
+              name: 'write_file',
+              arguments: isBackend
+                ? { path: 'apps/backend/routes.ts', content: 'export const route = "/health";\n' }
+                : { path: 'apps/frontend/page.tsx', content: 'export default function Page() { return null; }\n' },
+            },
+          ],
+          inputTokens: 120,
+          outputTokens: 45,
+          latencyMs: 180,
+          finishReason: 'tool_calls',
+        };
+      }
+      return {
+        text: isBackend
+          ? 'Created apps/backend/routes.ts exposing GET /health.'
+          : 'Created apps/frontend/page.tsx wired to /health.',
+        toolCalls: [],
+        inputTokens: 140,
+        outputTokens: 35,
+        latencyMs: 160,
+        finishReason: 'stop',
+      };
+    };
+
+    const toolEngine = new ToolEngine();
+    const orchestrator = new SubagentOrchestrator(db, registry, toolEngine);
+
+    let parentCall = 0;
+    let sawCachedReadReply = false;
+    let sawMergedSubagentReport = false;
+    const emittedEvents: AgentEvent['type'][] = [];
+
+    const agent = new AgentCore(db, registry, toolEngine, async (req) => {
+      parentCall++;
+      if (parentCall === 1) {
+        return {
+          text: 'Inspecting specs in parallel + verifying subdir cwd',
+          toolCalls: [
+            { id: 'p1_rf', name: 'read_file', arguments: { path: 'apps/backend/spec.txt' } },
+            { id: 'p1_batch', name: 'read_files', arguments: { paths: ['apps/backend/spec.txt', 'apps/frontend/ui.txt'] } },
+            { id: 'p1_cwd', name: 'run_command', arguments: { command: 'node -e "process.exit(0)"', cwd: 'apps/backend' } },
+          ],
+          inputTokens: 150,
+          outputTokens: 60,
+          latencyMs: 220,
+          finishReason: 'tool_calls',
+        };
+      }
+      if (parentCall === 2) {
+        return {
+          text: 'Re-reading unchanged spec cleanly + delegating parallel backend and frontend workers',
+          toolCalls: [
+            { id: 'p2_re_read', name: 'read_file', arguments: { path: 'apps/backend/spec.txt' } },
+            {
+              id: 'p2_del',
+              name: 'delegate_subtasks',
+              arguments: {
+                tasks: [
+                  {
+                    title: 'Backend API',
+                    role: 'developer',
+                    task: 'Backend API: create routes.ts',
+                    targetFiles: ['apps/backend'],
+                  },
+                  {
+                    title: 'Frontend UI',
+                    role: 'developer',
+                    task: 'Frontend UI: create page.tsx',
+                    targetFiles: ['apps/frontend'],
+                  },
+                ],
+              },
+            },
+          ],
+          inputTokens: 200,
+          outputTokens: 90,
+          latencyMs: 210,
+          finishReason: 'tool_calls',
+        };
+      }
+      sawCachedReadReply = req.messages.some(
+        (m) => m.role === 'tool' && m.toolCallId === 'p2_re_read' && m.content.includes('Cached in active context')
+      );
+      sawMergedSubagentReport = req.messages.some(
+        (m) =>
+          m.role === 'tool' &&
+          m.toolCallId === 'p2_del' &&
+          m.content.includes('[Merged Parallel Subagent Results') &&
+          m.content.includes('apps/backend/routes.ts') &&
+          m.content.includes('apps/frontend/page.tsx')
+      );
+      return {
+        text: 'Both parallel workers completed and merged cleanly.',
+        toolCalls: [],
+        inputTokens: 250,
+        outputTokens: 40,
+        latencyMs: 150,
+        finishReason: 'stop',
+      };
+    });
+
+    agent.setOrchestrator(orchestrator);
+    agent.on('agent_event', (evt: AgentEvent) => emittedEvents.push(evt.type));
+
+    const res = await agent.runTurn(session.id, 'Build backend and frontend modules in parallel', {
+      permissionMode: 'turbo',
+    });
+
+    assert.equal(res.status, 'completed');
+    assert.equal(sawCachedReadReply, true, 'Duplicate full read_file of unchanged file must hit context cache');
+    assert.equal(sawMergedSubagentReport, true, 'Coordinator must receive merged synthesis packets from parallel subagents');
+    assert.equal(fs.existsSync(path.join(tmpDir, 'apps', 'backend', 'routes.ts')), true);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'apps', 'frontend', 'page.tsx')), true);
+    assert.ok(emittedEvents.includes('subagent_updated'), 'Live subagent_updated SSE events must fire');
+    assert.ok(emittedEvents.includes('subagent_merged'), 'Live subagent_merged SSE event must fire');
+
+    const storedSubs = db.listSubagents(session.id);
+    assert.equal(storedSubs.length, 2);
+    assert.equal(storedSubs.every((s) => s.status === 'completed' && Boolean(s.mergeSummary)), true);
+
+    // Check EMA latency recorded
+    const updatedModel = db.listModels().find((m) => m.id === 'mdl_fast_local');
+    assert.ok((updatedModel?.avgLatencyMs ?? 0) > 0);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AgentCore resume checkpoints encourage parallel delegate_subtasks when multi-module plan steps remain', async () => {
+  const db = new ShreyXDatabase(':memory:');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shreyx-resume-parallel-test-'));
+
+  try {
+    const localProvider = db.createProvider({
+      name: 'Local Runtime',
+      vendor: 'Ollama',
+      protocol: 'ollama',
+      locality: 'local',
+      baseUrl: 'http://127.0.0.1:11434',
+      apiKeyEnvVar: null,
+      enabled: true,
+    });
+    db.upsertModel({
+      id: 'mdl_resume_local',
+      providerId: localProvider.id,
+      modelId: 'local-coder',
+      displayName: 'Local Coder',
+      capabilities: {
+        toolCalling: true,
+        structuredOutput: true,
+        streaming: true,
+        vision: false,
+        reasoning: false,
+        parallelToolCalls: true,
+        contextLength: 65536,
+      },
+      costPer1kInputUsd: 0,
+      costPer1kOutputUsd: 0,
+      avgLatencyMs: 120,
+      codingScore: 90,
+      toolReliability: 92,
+      isManual: true,
+      enabled: true,
+    });
+
+    const project = db.createProject({ name: 'resume-parallel-proj', rootPath: tmpDir });
+    const session = db.createSession({
+      projectId: project.id,
+      title: 'Resume parallel check',
+      permissionMode: 'turbo',
+      routingMode: 'local-only',
+    });
+
+    db.updateSession(session.id, {
+      handoff: {
+        ...session.handoff,
+        currentPlan: [
+          {
+            id: 'p8a',
+            title: 'Phase 8a: Backend runtime verification',
+            description: 'Fix backend runtime',
+            role: 'developer',
+            dependencies: [],
+            status: 'in_progress',
+          },
+          {
+            id: 'p8b',
+            title: 'Phase 8b: Backend test suite',
+            description: 'Run backend pytest',
+            role: 'tester',
+            dependencies: [],
+            status: 'pending',
+          },
+          {
+            id: 'p8c',
+            title: 'Phase 8c: Frontend verification',
+            description: 'Run frontend tests',
+            role: 'tester',
+            dependencies: [],
+            status: 'pending',
+          },
+        ],
+        filesModified: ['apps/backend/app/main.py', 'apps/frontend/src/app/page.tsx'],
+      },
+    });
+    db.addMessage({
+      sessionId: session.id,
+      role: 'user',
+      agentRole: 'orchestrator',
+      phase: 'plan',
+      content: 'Build backend and frontend',
+    });
+    db.addMessage({
+      sessionId: session.id,
+      role: 'tool',
+      agentRole: 'developer',
+      phase: 'execute',
+      content: 'write_file (ok)',
+      toolName: 'write_file',
+      toolArgs: { path: 'apps/backend/app/main.py' },
+      toolSuccess: true,
+    });
+
+    let capturedCheckpoint = '';
+    const registry = new ProviderRegistry(db);
+    const toolEngine = new ToolEngine();
+    const agent = new AgentCore(db, registry, toolEngine, async (req) => {
+      capturedCheckpoint = req.messages.map((m) => m.content).join('\n');
+      return {
+        text: 'Resumed with parallel awareness.',
+        toolCalls: [],
+        inputTokens: 100,
+        outputTokens: 20,
+        latencyMs: 50,
+        finishReason: 'stop',
+      };
+    });
+
+    await agent.runTurn(session.id, '', {
+      permissionMode: 'turbo',
+      resumeFromCheckpoint: true,
+    });
+
+    assert.match(capturedCheckpoint, /\[Resume Checkpoint\]/);
+    assert.match(capturedCheckpoint, /delegate_subtasks/);
+    assert.match(capturedCheckpoint, /Parallel execution rule/);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SubagentOrchestrator automatically recovers transient 429/503 errors and supports manual retrySubagent', async () => {
+  const db = new ShreyXDatabase(':memory:');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shreyx-subagent-recover-'));
+
+  try {
+    const prov = db.createProvider({
+      name: 'Local Runtime',
+      vendor: 'Ollama',
+      protocol: 'ollama',
+      locality: 'local',
+      baseUrl: 'http://127.0.0.1:11434',
+      apiKeyEnvVar: null,
+      enabled: true,
+    });
+    db.upsertModel({
+      id: 'mdl_rec_1',
+      providerId: prov.id,
+      modelId: 'coder-a',
+      displayName: 'Coder A',
+      capabilities: {
+        toolCalling: true,
+        structuredOutput: true,
+        streaming: true,
+        vision: false,
+        reasoning: false,
+        parallelToolCalls: true,
+        contextLength: 65536,
+      },
+      costPer1kInputUsd: 0,
+      costPer1kOutputUsd: 0,
+      avgLatencyMs: 100,
+      codingScore: 92,
+      toolReliability: 92,
+      isManual: true,
+      enabled: true,
+    });
+    db.upsertModel({
+      id: 'mdl_rec_2',
+      providerId: prov.id,
+      modelId: 'coder-b',
+      displayName: 'Coder B',
+      capabilities: {
+        toolCalling: true,
+        structuredOutput: true,
+        streaming: true,
+        vision: false,
+        reasoning: false,
+        parallelToolCalls: true,
+        contextLength: 65536,
+      },
+      costPer1kInputUsd: 0,
+      costPer1kOutputUsd: 0,
+      avgLatencyMs: 120,
+      codingScore: 90,
+      toolReliability: 90,
+      isManual: true,
+      enabled: true,
+    });
+
+    const project = db.createProject({ name: 'recover-proj', rootPath: tmpDir });
+    const session = db.createSession({
+      projectId: project.id,
+      title: 'Recovery Test',
+      permissionMode: 'turbo',
+      routingMode: 'local-only',
+    });
+
+    const registry = new ProviderRegistry(db);
+    let calls = 0;
+    registry.complete = async () => {
+      calls++;
+      if (calls === 1) {
+        throw new Error('Provider returned HTTP 429: {"status":429,"title":"Too Many Requests"}');
+      }
+      if (calls === 2) {
+        throw new Error('Provider returned HTTP 503: {"type":"Overloaded","code":503}');
+      }
+      return {
+        text: 'Recovered cleanly after transient overload.',
+        toolCalls: [],
+        inputTokens: 80,
+        outputTokens: 20,
+        latencyMs: 50,
+        finishReason: 'stop',
+      };
+    };
+
+    const toolEngine = new ToolEngine();
+    const orchestrator = new SubagentOrchestrator(db, registry, toolEngine);
+    const result = await orchestrator.runBatchAndMerge({
+      sessionId: session.id,
+      tasks: [
+        {
+          title: 'Backend recovery',
+          role: 'developer',
+          task: 'Verify backend endpoints',
+          targetFiles: ['apps/backend'],
+        },
+      ],
+      permissionMode: 'turbo',
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.runs.length, 1);
+    assert.equal(result.runs[0].status, 'completed');
+    assert.match(result.output, /Recovered cleanly after transient overload/);
+
+    // Verify manual retrySubagent on a saved failed row supersedes the failed row and launches a fresh run
+    const failedRow = db.createSubagent({
+      sessionId: session.id,
+      parentAgentId: null,
+      role: 'tester',
+      title: 'Frontend suite',
+      batchId: 'batch_old_fail',
+      task: 'Run frontend tests',
+      modelId: 'coder-a',
+      allowedTools: [],
+      depth: 1,
+      status: 'failed',
+      outputSummary: 'HTTP 503 Overloaded',
+      lockedFiles: ['apps/frontend'],
+      inputTokens: 0,
+      outputTokens: 0,
+    });
+    const retried = await orchestrator.retrySubagent(failedRow.id);
+    assert.notEqual(retried.id, failedRow.id);
+    const refreshedOld = db.getSubagent(failedRow.id);
+    assert.equal(refreshedOld?.status, 'cancelled');
+    assert.equal(refreshedOld?.mergeSummary, 'Superseded by retry');
+  } finally {
+    await new Promise((r) => setTimeout(r, 150));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SubagentOrchestrator extends productive workers past 25 steps, caches repeat reads, and search_code supports single file paths', async () => {
+  const db = new ShreyXDatabase(':memory:');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shreyx-adaptive-budget-'));
+
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'apps', 'backend'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'apps', 'backend', 'main.py'), 'router = APIRouter()\n', 'utf8');
+
+    const prov = db.createProvider({
+      name: 'Local Runtime',
+      vendor: 'Ollama',
+      protocol: 'ollama',
+      locality: 'local',
+      baseUrl: 'http://127.0.0.1:11434',
+      apiKeyEnvVar: null,
+      enabled: true,
+    });
+    db.upsertModel({
+      id: 'mdl_adapt_fast',
+      providerId: prov.id,
+      modelId: 'fast-coder',
+      displayName: 'Fast Coder',
+      capabilities: {
+        toolCalling: true,
+        structuredOutput: true,
+        streaming: true,
+        vision: false,
+        reasoning: false,
+        parallelToolCalls: true,
+        contextLength: 65536,
+      },
+      costPer1kInputUsd: 0,
+      costPer1kOutputUsd: 0,
+      avgLatencyMs: 80,
+      codingScore: 90,
+      toolReliability: 90,
+      isManual: true,
+      enabled: true,
+    });
+
+    const project = db.createProject({ name: 'adapt-proj', rootPath: tmpDir });
+    const session = db.createSession({
+      projectId: project.id,
+      title: 'Adaptive Budget Test',
+      permissionMode: 'turbo',
+      routingMode: 'local-only',
+    });
+
+    const toolEngine = new ToolEngine();
+    // 1. Verify search_code works cleanly when directory argument points to a single file path
+    const singleFileSearch = await toolEngine.execute(
+      'search_code',
+      { query: 'APIRouter', directory: 'apps/backend/main.py' },
+      { project, sessionId: session.id, agentRole: 'developer', permissionMode: 'turbo' }
+    );
+    assert.equal(singleFileSearch.ok, true);
+    assert.match(singleFileSearch.output, /apps\/backend\/main\.py:1:/);
+
+    // 2. Verify developer subagent extends beyond 25 steps when making real progress (not hard-capped at 20!)
+    //    and hits duplicate-read cache on second read_file of same unchanged file
+    let workerStep = 0;
+    let sawCachedRead = false;
+    const registry = new ProviderRegistry(db);
+    registry.complete = async (req) => {
+      workerStep++;
+      if (
+        req.messages.some(
+          (m) => m.role === 'tool' && m.content.includes('[Cached in worker context]')
+        )
+      ) {
+        sawCachedRead = true;
+      }
+      if (workerStep === 1 || workerStep === 2) {
+        return {
+          text: '',
+          toolCalls: [
+            { id: `rf_${workerStep}`, name: 'read_file', arguments: { path: 'apps/backend/main.py' } },
+          ],
+          inputTokens: 40,
+          outputTokens: 10,
+          latencyMs: 10,
+          finishReason: 'tool_calls',
+        };
+      }
+      if (workerStep <= 27) {
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: `wr_${workerStep}`,
+              name: 'write_file',
+              arguments: {
+                path: `apps/backend/step_${workerStep}.py`,
+                content: `STEP = ${workerStep}\n`,
+              },
+            },
+          ],
+          inputTokens: 40,
+          outputTokens: 15,
+          latencyMs: 10,
+          finishReason: 'tool_calls',
+        };
+      }
+      return {
+        text: 'Completed all 27 steps cleanly without hitting a 20-step ceiling.',
+        toolCalls: [],
+        inputTokens: 50,
+        outputTokens: 15,
+        latencyMs: 10,
+        finishReason: 'stop',
+      };
+    };
+
+    const orchestrator = new SubagentOrchestrator(db, registry, toolEngine);
+    const batchRes = await orchestrator.runBatchAndMerge({
+      sessionId: session.id,
+      tasks: [
+        {
+          title: 'Multi-step Backend',
+          role: 'developer',
+          task: 'Implement 27 modules',
+          targetFiles: ['apps/backend'],
+        },
+      ],
+      permissionMode: 'turbo',
+    });
+
+    assert.equal(batchRes.ok, true);
+    assert.equal(batchRes.runs[0].status, 'completed');
+    assert.ok((batchRes.runs[0].stepCount ?? 0) >= 27, 'Worker must extend smoothly past 20 and 25 steps');
+    assert.ok((batchRes.runs[0].maxSteps ?? 0) >= 35, 'maxSteps should dynamically expand to 35 on active progress');
+    assert.equal(sawCachedRead, true, 'Duplicate read_file in worker should hit worker read cache');
   } finally {
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

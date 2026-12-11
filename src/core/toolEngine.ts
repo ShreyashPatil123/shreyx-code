@@ -10,6 +10,7 @@ import type {
   ArtifactStatus,
   ArtifactType,
   ClarifyingQuestionItem,
+  PermissionMode,
   ProjectRecord,
 } from './types';
 import type { ShreyXDatabase } from './db';
@@ -22,6 +23,7 @@ import {
   parseSafeCommandSegments,
   redactSecrets,
   resolveProjectPath,
+  resolveSpawnTarget,
   resolveWorkspacePath,
   validateProjectEnvVars,
   wrapUntrustedContent,
@@ -42,6 +44,13 @@ import {
   validatePreviewPort,
   type BrowserPreviewEvent,
 } from './previewManager';
+import {
+  getBrowserControlMode,
+  observeBrowserPage,
+  openBrowserUrl,
+  runAgentBrowser,
+  setBrowserControlMode,
+} from './browser/agentBrowser';
 import { normalizeToolArguments } from './selfHealer';
 
 const IGNORED_DIRS = new Set([
@@ -90,9 +99,20 @@ export function detectFileLanguage(filePath: string): string {
   if (lower.endsWith('.ts') || lower.endsWith('.mts') || lower.endsWith('.cts')) return 'typescript';
   if (lower.endsWith('.jsx')) return 'jsx';
   if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'javascript';
-  if (lower.endsWith('.py')) return 'python';
-  if (lower.endsWith('.rs')) return 'rust';
-  if (lower.endsWith('.go')) return 'go';
+  if (lower.endsWith('.py') || lower.endsWith('.ipynb')) return 'python';
+  if (lower.endsWith('.rs') || lower === 'cargo.toml') return 'rust';
+  if (lower.endsWith('.go') || lower === 'go.mod') return 'go';
+  if (lower.endsWith('.java') || lower === 'pom.xml' || lower === 'build.gradle') return 'java';
+  if (lower.endsWith('.kt') || lower.endsWith('.kts') || lower === 'build.gradle.kts') return 'kotlin';
+  if (/\.(cpp|cc|cxx|hpp|hh|hxx)$/i.test(lower) || lower === 'cmakelists.txt') return 'cpp';
+  if (/\.(c|h)$/i.test(lower)) return 'c';
+  if (lower.endsWith('.cs') || lower.endsWith('.csproj') || lower.endsWith('.sln')) return 'csharp';
+  if (lower.endsWith('.dart') || lower === 'pubspec.yaml') return 'dart';
+  if (lower.endsWith('.swift') || lower === 'package.swift') return 'swift';
+  if (lower.endsWith('.php') || lower === 'composer.json') return 'php';
+  if (lower.endsWith('.rb') || lower === 'gemfile') return 'ruby';
+  if (lower.endsWith('.vue')) return 'vue';
+  if (lower.endsWith('.svelte')) return 'svelte';
   if (lower.endsWith('.json') || lower.endsWith('.jsonc')) return 'json';
   if (lower.endsWith('.md') || lower.endsWith('.mdx')) return 'markdown';
   if (lower.endsWith('.css') || lower.endsWith('.scss')) return 'css';
@@ -127,6 +147,13 @@ export interface LiveCommandProgressEvent {
   updatedAt: string;
 }
 
+export interface DelegateSubtaskSpec {
+  title: string;
+  role: AgentRole;
+  task: string;
+  targetFiles?: string[];
+}
+
 export interface ToolExecutionContext {
   project: ProjectRecord;
   sessionId: string;
@@ -134,6 +161,7 @@ export interface ToolExecutionContext {
   activeRootOverride?: string | null;
   allowedTools?: string[];
   lockedFiles?: Set<string>;
+  permissionMode?: PermissionMode;
   bypassApproval?: boolean;
   approvalId?: string | null;
   abortSignal?: AbortSignal;
@@ -146,11 +174,13 @@ export interface ToolExecutionContext {
   onArtifactCreated?: (artifact: ArtifactRecord) => void;
   onArtifactUpdated?: (artifact: ArtifactRecord) => void;
   onProjectPromoted?: (project: ProjectRecord) => void;
+  onDelegateSubtasks?: (tasks: DelegateSubtaskSpec[]) => Promise<{ ok: boolean; output: string }>;
 }
 
 export interface ToolExecutionResult {
   ok: boolean;
   output: string;
+  metadata?: Record<string, unknown>;
   requiresApproval?: {
     actionType: 'command' | 'file_delete' | 'git_write' | 'secret_access';
     summary: string;
@@ -204,6 +234,25 @@ export const CORE_TOOL_DEFINITIONS: CanonicalToolDefinition[] = [
         endLine: { type: 'integer', description: 'Optional 1-based end line.' },
       },
       required: ['path'],
+    },
+  },
+  {
+    name: 'read_files',
+    description: 'Batch read up to 10 workspace text files in a single call to minimize round trips.',
+    parameters: {
+      type: 'object',
+      properties: {
+        paths: {
+          type: 'array',
+          description: 'List of up to 10 relative file paths to read together.',
+          items: { type: 'string' },
+        },
+        maxLinesPerFile: {
+          type: 'integer',
+          description: 'Optional max lines per file (default 140).',
+        },
+      },
+      required: ['paths'],
     },
   },
   {
@@ -298,11 +347,15 @@ export const CORE_TOOL_DEFINITIONS: CanonicalToolDefinition[] = [
   {
     name: 'run_command',
     description:
-      'Execute a single direct command (no shell operators) inside the workspace to run tests, linters, typechecks, or builds.',
+      'Execute a single direct command (no shell operators) inside the workspace (or optional cwd subfolder) to run tests, linters, typechecks, or builds.',
     parameters: {
       type: 'object',
       properties: {
         command: { type: 'string', description: 'Command and arguments, e.g. "npm run lint" or "git status".' },
+        cwd: {
+          type: 'string',
+          description: 'Optional relative subdirectory inside the project (e.g. "apps/frontend") instead of "cd ...".',
+        },
       },
       required: ['command'],
     },
@@ -701,6 +754,30 @@ export const CORE_TOOL_DEFINITIONS: CanonicalToolDefinition[] = [
     },
   },
   {
+    name: 'browser_automate',
+    description:
+      'Control the built-in ShreyX Browser (powered by agent-browser + lazy OCR fallback) when a task requires opening a live app or webpage, inspecting UI/canvas text, clicking refs, filling forms, or verifying visual behavior. Only call when browser interaction is genuinely needed.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['open', 'observe', 'click', 'fill', 'press', 'scroll', 'back', 'reload'],
+          description: 'Browser action to perform.',
+        },
+        url: { type: 'string', description: 'Target URL (for action="open").' },
+        target: { type: 'string', description: 'Element ref (e.g. "@e3") or CSS selector (for click/fill).' },
+        value: { type: 'string', description: 'Text to enter (for fill) or key name (for press, e.g. "Enter").' },
+        direction: { type: 'string', enum: ['up', 'down'], description: 'Scroll direction (for scroll).' },
+        includeOcr: {
+          type: 'boolean',
+          description: 'Force lazy OCR screen reading alongside DOM snapshot (auto-enabled if DOM is sparse).',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
     name: 'save_research_artifact',
     description:
       'Persist a structured Research Report artifact with verified sources, citations, findings, and a plain-language summary for side-by-side review.',
@@ -727,6 +804,50 @@ export const CORE_TOOL_DEFINITIONS: CanonicalToolDefinition[] = [
         },
       },
       required: ['title', 'summary', 'contentMarkdown'],
+    },
+  },
+  {
+    name: 'delegate_subtasks',
+    description:
+      'Launch 1 to 3 parallel specialist subagents (isolated contexts, disjoint folder/file scopes) to build features, fix/audit modules, or run backend/frontend test & verification suites simultaneously and return their merged summary reports.',
+    parameters: {
+      type: 'object',
+      properties: {
+        tasks: {
+          type: 'array',
+          description: '1 to 3 parallel tasks with non-overlapping targetFiles / directory prefixes.',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: 'Concise 2-5 word label shown in UI.' },
+              role: {
+                type: 'string',
+                enum: [
+                  'developer',
+                  'debugger',
+                  'tester',
+                  'researcher',
+                  'architect',
+                  'code_reviewer',
+                  'security_reviewer',
+                  'ui_reviewer',
+                ],
+              },
+              task: {
+                type: 'string',
+                description: 'Detailed implementation/verification instructions including API/type contracts.',
+              },
+              targetFiles: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Owned folder prefixes or file paths (e.g. ["apps/backend"]).',
+              },
+            },
+            required: ['title', 'role', 'task'],
+          },
+        },
+      },
+      required: ['tasks'],
     },
   },
 ];
@@ -906,6 +1027,8 @@ export class ToolEngine {
     const start = Date.now();
     const actId = `fa_${++this.activitySeq}_${start}`;
     const args = normalizeToolArguments(toolName, rawArgs);
+    const permissionMode: PermissionMode = ctx.permissionMode ?? 'auto';
+    const effectiveBypass = Boolean(ctx.bypassApproval || permissionMode === 'turbo');
 
     if (ctx.allowedTools && !ctx.allowedTools.includes(toolName)) {
       return {
@@ -930,7 +1053,7 @@ export class ToolEngine {
         }
         this.emitActivity(ctx, actId, `${registered.serverName}/${registered.originalToolName}`, 'analyzing', 'in_progress');
         const res = await this.mcpBridge.callServerTool(registered.serverId, registered.originalToolName, args, {
-          bypassPermissionAsk: ctx.bypassApproval,
+          bypassPermissionAsk: effectiveBypass,
         });
         if (res.requiresApproval) {
           this.emitActivity(ctx, actId, `${registered.serverName}/${registered.originalToolName}`, 'analyzing', 'failed', {
@@ -1037,7 +1160,7 @@ export class ToolEngine {
         case 'read_file': {
           const relPath = String(args.path ?? '');
           this.emitActivity(ctx, actId, relPath, 'reading', 'in_progress');
-          if (isSensitiveFilePath(relPath) && !ctx.bypassApproval) {
+          if (isSensitiveFilePath(relPath) && !effectiveBypass) {
             this.emitActivity(ctx, actId, relPath, 'reading', 'failed', {
               durationMs: Date.now() - start,
               summary: 'Approval required',
@@ -1081,6 +1204,64 @@ export class ToolEngine {
           return {
             ok: true,
             output: wrapUntrustedContent(resolved.displayPath, slice + truncatedNote),
+            metadata: {
+              path: relPath,
+              displayPath: resolved.displayPath,
+              startLine,
+              endLine,
+              totalLines: lines.length,
+              truncated: endLine < lines.length || startLine > 1,
+            },
+            durationMs: Date.now() - start,
+          };
+        }
+
+        case 'read_files': {
+          const rawPaths = Array.isArray(args.paths) ? args.paths.map(String).filter(Boolean).slice(0, 10) : [];
+          if (rawPaths.length === 0) {
+            return { ok: false, output: 'read_files requires a non-empty paths array.', durationMs: Date.now() - start };
+          }
+          const maxLines = Math.max(20, Math.min(240, Number(args.maxLinesPerFile ?? 140)));
+          const parts: string[] = [];
+          const readSummaries: Array<{ displayPath: string; totalLines: number; endLine: number }> = [];
+          for (const relPath of rawPaths) {
+            if (isSensitiveFilePath(relPath) && !effectiveBypass) {
+              return {
+                ok: false,
+                output: `Reading sensitive file "${relPath}" requires explicit user approval.`,
+                requiresApproval: {
+                  actionType: 'secret_access',
+                  summary: `Read sensitive file: ${relPath}`,
+                  riskLevel: 'high',
+                  details: { toolName: 'read_file', args: { path: relPath } },
+                },
+                durationMs: Date.now() - start,
+              };
+            }
+            const resolved = resolveProjectPath(ctx.project, relPath, activeRoot);
+            if (!fs.existsSync(resolved.absPath) || fs.statSync(resolved.absPath).isDirectory()) {
+              parts.push(`=== ${relPath} ===\n(File not found or is a directory)`);
+              continue;
+            }
+            const raw = fs.readFileSync(resolved.absPath, 'utf8');
+            const lines = raw.split('\n');
+            const endLine = Math.min(lines.length, maxLines);
+            const slice = lines
+              .slice(0, endLine)
+              .map((line, idx) => `${idx + 1}: ${line}`)
+              .join('\n');
+            const more = endLine < lines.length ? `\n... (${lines.length - endLine} more lines omitted)` : '';
+            parts.push(wrapUntrustedContent(resolved.displayPath, slice + more));
+            readSummaries.push({ displayPath: resolved.displayPath, totalLines: lines.length, endLine });
+            this.emitActivity(ctx, `${actId}_${readSummaries.length}`, resolved.displayPath, 'reading', 'completed', {
+              durationMs: Date.now() - start,
+              summary: `Lines 1-${endLine}`,
+            });
+          }
+          return {
+            ok: true,
+            output: parts.join('\n\n'),
+            metadata: { readSummaries },
             durationMs: Date.now() - start,
           };
         }
@@ -1125,7 +1306,7 @@ export class ToolEngine {
           const absCandidate = resolved.absPath;
           const op: FileActivityOperation = fs.existsSync(absCandidate) ? 'editing' : 'creating';
           this.emitActivity(ctx, actId, resolved.displayPath, op, 'in_progress');
-          if (isSensitiveFilePath(relPath) && !ctx.bypassApproval) {
+          if (isSensitiveFilePath(relPath) && !effectiveBypass) {
             this.emitActivity(ctx, actId, resolved.displayPath, op, 'failed', {
               durationMs: Date.now() - start,
               summary: 'Approval required',
@@ -1142,7 +1323,7 @@ export class ToolEngine {
               durationMs: Date.now() - start,
             };
           }
-          if (ctx.lockedFiles?.has(relPath) || ctx.lockedFiles?.has(resolved.displayPath)) {
+          if (this.isPathLocked(ctx.lockedFiles, relPath, resolved.displayPath)) {
             this.emitActivity(ctx, actId, resolved.displayPath, op, 'failed', {
               durationMs: Date.now() - start,
               summary: 'Locked by subagent',
@@ -1175,7 +1356,7 @@ export class ToolEngine {
           const oldText = String(args.oldText ?? '');
           const newText = String(args.newText ?? '');
           this.emitActivity(ctx, actId, relPath, 'editing', 'in_progress');
-          if (isSensitiveFilePath(relPath) && !ctx.bypassApproval) {
+          if (isSensitiveFilePath(relPath) && !effectiveBypass) {
             this.emitActivity(ctx, actId, relPath, 'editing', 'failed', { durationMs: Date.now() - start });
             return {
               ok: false,
@@ -1190,7 +1371,7 @@ export class ToolEngine {
             };
           }
           const resolved = resolveProjectPath(ctx.project, relPath, activeRoot);
-          if (ctx.lockedFiles?.has(relPath) || ctx.lockedFiles?.has(resolved.displayPath)) {
+          if (this.isPathLocked(ctx.lockedFiles, relPath, resolved.displayPath)) {
             this.emitActivity(ctx, actId, resolved.displayPath, 'editing', 'failed', { durationMs: Date.now() - start });
             return {
               ok: false,
@@ -1236,7 +1417,7 @@ export class ToolEngine {
         case 'delete_file': {
           const relPath = String(args.path ?? '');
           this.emitActivity(ctx, actId, relPath, 'deleting', 'in_progress');
-          if (!ctx.bypassApproval) {
+          if (!effectiveBypass) {
             this.emitActivity(ctx, actId, relPath, 'deleting', 'failed', {
               durationMs: Date.now() - start,
               summary: 'Approval required',
@@ -1275,7 +1456,20 @@ export class ToolEngine {
 
         case 'run_command': {
           const command = String(args.command ?? '').trim();
-          const cmdOp: FileActivityOperation = /test|vitest|jest|pytest|lint|tsc|build|check/i.test(command)
+          const requestedCwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : null;
+          let cmdCwd = activeRoot;
+          if (requestedCwd) {
+            const resolvedCwd = resolveProjectPath(ctx.project, requestedCwd, activeRoot);
+            if (!fs.existsSync(resolvedCwd.absPath) || !fs.statSync(resolvedCwd.absPath).isDirectory()) {
+              return {
+                ok: false,
+                output: `Working directory "${requestedCwd}" does not exist inside the project.`,
+                durationMs: Date.now() - start,
+              };
+            }
+            cmdCwd = resolvedCwd.absPath;
+          }
+          const cmdOp: FileActivityOperation = /test|vitest|jest|pytest|phpunit|rspec|ctest|lint|tsc|build|check|clippy|vet|analyze/i.test(command)
             ? 'testing'
             : /fmt|prettier|eslint --fix/i.test(command)
               ? 'formatting'
@@ -1283,10 +1477,10 @@ export class ToolEngine {
           this.emitActivity(ctx, actId, command, cmdOp, 'in_progress');
 
           const policy = evaluateCommandPolicy(command, {
-            autoApproveSafeCommands: ctx.project.autoApproveSafeCommands,
+            autoApproveSafeCommands: permissionMode === 'default' ? false : ctx.project.autoApproveSafeCommands,
           });
 
-          if (policy.action === 'deny') {
+          if (policy.action === 'deny' && permissionMode !== 'turbo') {
             this.emitActivity(ctx, actId, command, cmdOp, 'failed', {
               durationMs: Date.now() - start,
               summary: 'Blocked by sandbox',
@@ -1298,18 +1492,27 @@ export class ToolEngine {
             };
           }
 
-          if (policy.action === 'require_approval' && !ctx.bypassApproval) {
+          const shouldAskForCommand =
+            !effectiveBypass &&
+            (permissionMode === 'default' || policy.action === 'require_approval');
+
+          if (shouldAskForCommand) {
             const actionType = command.startsWith('git ') ? 'git_write' : 'command';
             const riskLevel = policy.riskLevel === 'low' ? 'medium' : policy.riskLevel;
             const rawDetails: Record<string, unknown> = {
               toolName,
               command,
-              cwd: activeRoot,
-              reason: policy.reason,
+              cwd: cmdCwd,
+              args: requestedCwd ? { command, cwd: requestedCwd } : { command },
+              reason:
+                permissionMode === 'default' && policy.action === 'allow'
+                  ? 'Default permission mode requires explicit confirmation for terminal requests.'
+                  : policy.reason,
               category: policy.category ?? 'unknown_binary',
             };
             const scope = computeNarrowPermissionScope(actionType, rawDetails, riskLevel);
             const preApprovedByScope =
+              permissionMode === 'auto' &&
               scope.allowAlwaysEligible &&
               this.db !== null &&
               this.db.hasScopedPermission(ctx.project.id, actionType, scope.scopeKey);
@@ -1321,7 +1524,7 @@ export class ToolEngine {
               });
               return {
                 ok: false,
-                output: `Approval required before running "${command}": ${policy.reason}`,
+                output: `Approval required before running "${command}": ${rawDetails.reason}`,
                 requiresApproval: {
                   actionType,
                   summary: `Execute command: ${command}`,
@@ -1330,7 +1533,7 @@ export class ToolEngine {
                     ...rawDetails,
                     scopeKey: scope.scopeKey,
                     scopeLabel: scope.scopeLabel,
-                    allowAlwaysEligible: scope.allowAlwaysEligible,
+                    allowAlwaysEligible: permissionMode === 'auto' && scope.allowAlwaysEligible,
                     reversible: scope.reversible,
                   },
                 },
@@ -1353,7 +1556,7 @@ export class ToolEngine {
           };
 
           const isLongRunningCmd =
-            /\b(install|ci|add|update|upgrade|build|compile|bundle|test|vitest|jest|pytest|playwright|cypress|pip|pip3|uv|poetry|cargo|go\s+build|go\s+test|next|vite|alembic|prisma)\b/i.test(
+            /\b(install|ci|add|update|upgrade|build|compile|bundle|test|vitest|jest|pytest|phpunit|rspec|playwright|cypress|pip|pip3|uv|poetry|cargo|go\s+build|go\s+test|mvn|gradle|gradlew|dotnet|composer|swift|dart|flutter|cmake|ctest|next|vite|alembic|prisma)\b/i.test(
               command
             );
           const timeoutMs = isLongRunningCmd ? 180_000 : 60_000;
@@ -1375,10 +1578,10 @@ export class ToolEngine {
               }
               return waiting ? 'Installing dependencies (waiting on registry)...' : 'Installing dependencies...';
             }
-            if (/\b(build|compile|tsc|vite\s+build|next\s+build|cargo\s+build)\b/.test(lowerCmd)) {
+            if (/\b(build|compile|tsc|vite\s+build|next\s+build|cargo\s+build|go\s+build|mvn|gradle|dotnet\s+build|swift\s+build|cmake)\b/.test(lowerCmd)) {
               return waiting ? 'Building project (compiling)...' : 'Building project...';
             }
-            if (/\b(test|vitest|jest|pytest|playwright|cypress)\b/.test(lowerCmd)) {
+            if (/\b(test|vitest|jest|pytest|phpunit|rspec|ctest|cargo\s+test|go\s+test|dotnet\s+test|flutter\s+test|dart\s+test|swift\s+test|playwright|cypress)\b/.test(lowerCmd)) {
               return waiting ? 'Running test suite (waiting)...' : 'Running tests...';
             }
             if (/\b(lint|eslint|ruff|mypy|typecheck|check)\b/.test(lowerCmd)) {
@@ -1406,7 +1609,7 @@ export class ToolEngine {
             ctx.onCommandProgress({
               id: cmdId,
               command,
-              cwd: activeRoot,
+              cwd: cmdCwd,
               status: effectiveStatus,
               phaseLabel:
                 status === 'completed'
@@ -1431,10 +1634,12 @@ export class ToolEngine {
 
           const runSegmentStreaming = (seg: { binary: string; args: string[] }): Promise<{ code: number; output: string }> =>
             new Promise((resolve, reject) => {
-              const child = spawn(seg.binary, seg.args, {
-                cwd: activeRoot,
+              const spawnTarget = resolveSpawnTarget(seg.binary, seg.args, cmdCwd);
+              const child = spawn(spawnTarget.command, spawnTarget.args, {
+                cwd: cmdCwd,
                 env: execEnv,
                 shell: false,
+                windowsHide: spawnTarget.windowsHide,
                 stdio: ['ignore', 'pipe', 'pipe'],
               });
               let segOut = '';
@@ -1729,7 +1934,7 @@ export class ToolEngine {
           const params = (args.params && typeof args.params === 'object' ? args.params : {}) as Record<string, unknown>;
           const result = await this.githubBridge.execute(action, params, {
             currentAccountId: null,
-            confirmedDestructive: Boolean(ctx.bypassApproval),
+            confirmedDestructive: effectiveBypass,
           });
           if (result.requiresConfirmation) {
             return {
@@ -2006,6 +2211,100 @@ export class ToolEngine {
           };
         }
 
+        case 'browser_automate': {
+          const action = String(args.action ?? 'observe').trim() as
+            | 'open'
+            | 'observe'
+            | 'click'
+            | 'fill'
+            | 'press'
+            | 'scroll'
+            | 'back'
+            | 'reload';
+          if (getBrowserControlMode(ctx.sessionId) === 'manual' && action !== 'open' && action !== 'observe') {
+            setBrowserControlMode(ctx.sessionId, 'auto');
+          } else {
+            setBrowserControlMode(ctx.sessionId, 'auto');
+          }
+          this.emitActivity(ctx, actId, String(args.url || args.target || action), 'testing', 'in_progress', {
+            summary: `Browser ${action}`,
+          });
+
+          try {
+            if (action === 'open') {
+              const rawUrl = String(args.url ?? '').trim();
+              const frame = await openBrowserUrl(ctx.sessionId, rawUrl, 'auto');
+              if (!frame.alive && frame.error) {
+                this.emitActivity(ctx, actId, rawUrl, 'testing', 'failed', { durationMs: Date.now() - start });
+                return { ok: false, output: frame.error, durationMs: Date.now() - start };
+              }
+            } else if (action === 'click') {
+              const targetRef = String(args.target ?? '').trim();
+              if (!targetRef) return { ok: false, output: 'click requires "target" ref or selector.', durationMs: Date.now() - start };
+              const res = await runAgentBrowser(ctx.sessionId, ['click', targetRef], 15_000);
+              if (!res.ok) return { ok: false, output: res.stderr || 'Click failed.', durationMs: Date.now() - start };
+            } else if (action === 'fill') {
+              const targetRef = String(args.target ?? '').trim();
+              const value = String(args.value ?? '');
+              if (!targetRef) return { ok: false, output: 'fill requires "target" ref or selector.', durationMs: Date.now() - start };
+              const res = await runAgentBrowser(ctx.sessionId, ['fill', targetRef, value], 15_000);
+              if (!res.ok) return { ok: false, output: res.stderr || 'Fill failed.', durationMs: Date.now() - start };
+            } else if (action === 'press') {
+              const key = String(args.value ?? 'Enter');
+              await runAgentBrowser(ctx.sessionId, ['press', key], 10_000);
+            } else if (action === 'scroll') {
+              const dir = args.direction === 'up' ? 'up' : 'down';
+              await runAgentBrowser(ctx.sessionId, ['scroll', dir, '400'], 10_000);
+            } else if (action === 'back') {
+              await runAgentBrowser(ctx.sessionId, ['back'], 10_000);
+            } else if (action === 'reload') {
+              await runAgentBrowser(ctx.sessionId, ['reload'], 12_000);
+            }
+
+            const obs = await observeBrowserPage(ctx.sessionId, {
+              includeOcr: Boolean(args.includeOcr),
+            });
+
+            if (obs.url) {
+              ctx.onBrowserPreview?.({
+                sessionId: ctx.sessionId,
+                port: null,
+                url: obs.url,
+                displayUrl: obs.url,
+                title: obs.title || 'Automated Browser',
+                status: 'running',
+                logs: [`[agent-browser] ${action} -> ${obs.url}`],
+                startedAt: new Date().toISOString(),
+              });
+            }
+
+            this.emitActivity(ctx, actId, obs.url || action, 'testing', obs.ok ? 'completed' : 'failed', {
+              durationMs: Date.now() - start,
+              summary: obs.title || obs.url || action,
+            });
+
+            const lines = [
+              `URL: ${obs.url || '(none)'}`,
+              `Title: ${obs.title || '(none)'}`,
+              '',
+              'DOM Snapshot & Refs:',
+              obs.snapshot || '(empty snapshot)',
+            ];
+            if (obs.ocr && obs.ocr.text) {
+              lines.push('', 'Visual OCR Text (fallback eyes):', obs.ocr.text.slice(0, 4000));
+            }
+            return {
+              ok: obs.ok,
+              output: wrapUntrustedContent(`browser:${obs.url || action}`, lines.join('\n')),
+              durationMs: Date.now() - start,
+            };
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.emitActivity(ctx, actId, action, 'testing', 'failed', { durationMs: Date.now() - start });
+            return { ok: false, output: `Browser automation error: ${msg}`, durationMs: Date.now() - start };
+          }
+        }
+
         case 'extract_page_content': {
           if (!this.researchService) {
             return { ok: false, output: 'Web research service is not configured.', durationMs: Date.now() - start };
@@ -2226,6 +2525,42 @@ export class ToolEngine {
           }
         }
 
+        case 'delegate_subtasks': {
+          if (!ctx.onDelegateSubtasks) {
+            return {
+              ok: false,
+              output: 'Parallel subagent delegation is unavailable in this execution context.',
+              durationMs: Date.now() - start,
+            };
+          }
+          const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
+          const normalizedTasks: DelegateSubtaskSpec[] = rawTasks
+            .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+            .slice(0, 3)
+            .map((t, idx) => ({
+              title: String(t.title ?? `Worker ${idx + 1}`).trim().slice(0, 80),
+              role: (typeof t.role === 'string' && t.role.trim() ? t.role.trim() : 'developer') as AgentRole,
+              task: String(t.task ?? '').trim(),
+              targetFiles: Array.isArray(t.targetFiles)
+                ? t.targetFiles.map(String).map((s) => s.trim()).filter(Boolean)
+                : [],
+            }))
+            .filter((t) => t.task.length > 0);
+          if (normalizedTasks.length === 0) {
+            return {
+              ok: false,
+              output: 'delegate_subtasks requires at least 1 task with a non-empty task description.',
+              durationMs: Date.now() - start,
+            };
+          }
+          const delegated = await ctx.onDelegateSubtasks(normalizedTasks);
+          return {
+            ok: delegated.ok,
+            output: delegated.output,
+            durationMs: Date.now() - start,
+          };
+        }
+
         default:
           return {
             ok: false,
@@ -2240,6 +2575,22 @@ export class ToolEngine {
         durationMs: Date.now() - start,
       };
     }
+  }
+
+  private isPathLocked(lockedFiles: Set<string> | undefined, relPath: string, displayPath: string): boolean {
+    if (!lockedFiles || lockedFiles.size === 0) return false;
+    const normalize = (p: string) => p.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').toLowerCase();
+    const candidates = [normalize(relPath), normalize(displayPath)].filter(Boolean);
+    for (const rawLock of lockedFiles) {
+      const lock = normalize(rawLock);
+      if (!lock) continue;
+      for (const target of candidates) {
+        if (target === lock || target.startsWith(`${lock}/`)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private walkDirectory(root: string, currentDir: string, depth: number, maxDepth: number): string[] {
@@ -2278,8 +2629,31 @@ export class ToolEngine {
     }
     const lowerQuery = query.toLowerCase();
 
+    const scanFile = (full: string) => {
+      const rel = path.relative(root, full).replace(/\\/g, '/');
+      if (isSensitiveFilePath(rel)) return;
+      const stat = fs.statSync(full);
+      if (stat.size > 300_000) return;
+      const text = fs.readFileSync(full, 'utf8');
+      if (text.includes('\0')) return;
+      const lines = text.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const matched = regex ? regex.test(lines[i]) : lines[i].toLowerCase().includes(lowerQuery);
+        if (matched) {
+          hits.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 160)}`);
+          if (hits.length >= maxHits) break;
+        }
+      }
+    };
+
     const scan = (current: string) => {
       if (hits.length >= maxHits || !fs.existsSync(current)) return;
+      const rootStat = fs.statSync(current);
+      if (rootStat.isFile()) {
+        scanFile(current);
+        return;
+      }
+      if (!rootStat.isDirectory()) return;
       const items = fs.readdirSync(current, { withFileTypes: true });
       for (const item of items) {
         if (hits.length >= maxHits) break;
@@ -2288,20 +2662,7 @@ export class ToolEngine {
         if (item.isDirectory()) {
           scan(full);
         } else {
-          const rel = path.relative(root, full).replace(/\\/g, '/');
-          if (isSensitiveFilePath(rel)) continue;
-          const stat = fs.statSync(full);
-          if (stat.size > 300_000) continue;
-          const text = fs.readFileSync(full, 'utf8');
-          if (text.includes('\0')) continue;
-          const lines = text.split('\n');
-          for (let i = 0; i < lines.length; i++) {
-            const matched = regex ? regex.test(lines[i]) : lines[i].toLowerCase().includes(lowerQuery);
-            if (matched) {
-              hits.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 160)}`);
-              if (hits.length >= maxHits) break;
-            }
-          }
+          scanFile(full);
         }
       }
     };

@@ -24,6 +24,7 @@ const SIMPLE_LOOKUP_PATTERN =
 const PLAN_ONLY_CORE_TOOLS = new Set([
   'list_files',
   'read_file',
+  'read_files',
   'search_code',
   'git_status',
   'git_log',
@@ -270,6 +271,7 @@ export function selectToolsForTurn(params: {
 
 const OPTIONAL_RESEARCH_TOOLS_ON_TIGHT_TPM = new Set([
   'browse_website',
+  'browser_automate',
   'extract_page_content',
   'compare_sources',
   'inspect_package_registry',
@@ -278,7 +280,7 @@ const OPTIONAL_RESEARCH_TOOLS_ON_TIGHT_TPM = new Set([
 ]);
 
 const RESEARCH_INTENT_PATTERN =
-  /\b(search|web|internet|online|docs|documentation|official|latest|version|npm|pypi|crates|github|compare|benchmark|research|url|website|http|https|fetch|browse|api\s+reference)\b/i;
+  /\b(search|web|internet|online|docs|documentation|official|latest|version|npm|pypi|crates|github|compare|benchmark|research|url|website|http|https|fetch|browse|browser|click|login|form|screenshot|ocr|preview|ui|api\s+reference)\b/i;
 
 function compactJsonSchemaNode(node: unknown): unknown {
   if (!node || typeof node !== 'object') return node;

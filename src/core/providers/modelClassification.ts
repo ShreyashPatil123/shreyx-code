@@ -40,6 +40,10 @@ const NON_CHAT_MODEL_RULES: IneligibleRule[] = [
     pattern: /starcoder|codellama-\d+b-python|codegeex2|santacoder|incoder|text-davinci|babbage-002|davinci-002/i,
     category: 'completion-only base',
   },
+  {
+    pattern: /:batch$/i,
+    category: 'asynchronous batch API endpoint',
+  },
 ];
 
 /**

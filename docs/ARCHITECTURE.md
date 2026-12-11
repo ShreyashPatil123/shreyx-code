@@ -16,7 +16,8 @@
 | Execution Sandbox | `src/core/sandbox.ts` | Realpath workspace boundary enforcement, argv command parsing without shell interpolation, command policy classification, secret redaction, SSRF URL guards, and honest OS isolation disclosure. |
 | Git Workspace Manager | `src/core/gitManager.ts` | Safe `execFile('git', ...)` inspection for status, diffs, commit logs, and non-destructive stash-create checkpoints. |
 | Tool Engine | `src/core/toolEngine.ts` | Real workspace tools (`list_files`, `read_file`, `search_code`, `write_file`, `edit_file`, `delete_file`, `run_command`, `git_*`, `update_plan`) with pre-edit rollback snapshots. |
-| Context Engine | `src/core/contextEngine.ts` | Discovers repository instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `package.json`), estimates token budgets, compacts long histories deterministically, and serializes `TaskHandoff` artifacts. |
+| Context Engine | `src/core/contextEngine.ts` | Discovers repository instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), polyglot manifests across 14+ languages (`languageSelector.ts`), installed toolchains, estimates token budgets, compacts long histories deterministically, and serializes `TaskHandoff` artifacts. |
+| Polyglot Language & Toolchain Selector | `src/core/languageSelector.ts` | Inspects root & monorepo sub-packages (`apps/*`, `packages/*`, `services/*`), probes installed compilers/runtimes/package managers, maps native build/test/lint/run commands, and selects stacks objectively without Python bias. |
 | Agent Core | `src/core/agentCore.ts` | Genuine loop (`understand -> gather_context -> plan -> execute -> observe -> evaluate -> correct -> verify -> complete`) with loop-guard strategy pivots, iteration limits, pause/resume/cancel, redirection, and approval pausing. |
 | Subagent Orchestrator | `src/core/orchestrator.ts` | Spawns least-privilege specialist agents (`planner`, `architect`, `researcher`, `developer`, `debugger`, `tester`, `code_reviewer`, `security_reviewer`, `ui_reviewer`) with concurrency/depth limits and file locks. |
 | Evaluation Harness | `src/core/evaluation.ts` | Reproducible deterministic benchmarks measuring ShreyX orchestration & safety invariants independently of LLMs. |
@@ -35,3 +36,12 @@
 - **Phase 3 (Foundation Delivered, Expanding)**: Role-scoped Subagent Orchestrator with file locks, depth/concurrency caps, and per-role routing. Next: isolated `git worktree` sandboxes per concurrent developer subagent.
 - **Phase 4 (Planned)**: Playwright browser verification tool binding, stdio/HTTP MCP external server registry, ACP editor protocol adapter, and Tauri 2 native desktop packaging with OS keychain binding.
 - **Phase 5 (Planned — Contract Pending)**: ShreyX Bridge remote-worker adapter (will integrate strictly against the actual Bridge repository contract once inspected; no synthetic contract invented).
+
+## 5. Polyglot Language Selection & Root-Cause Fix (No Python Bias)
+
+- **Root Causes Addressed**:
+  1. `contextEngine.ts` previously parsed only `package.json`, leaving non-JS/TS and monorepo stacks invisible to the prompt.
+  2. `agentCore.ts` lacked toolchain availability data and objective workload-based stack selection guidance, causing LLMs to default to Python out of training familiarity.
+  3. `sandbox.ts` and `toolEngine.ts` had incomplete safe-command and file-language coverage for Kotlin, PHP, Ruby, Swift, C/C++ build systems, and .NET/JVM wrappers.
+  4. `FileTechIcon.tsx` rendered boxed text badges (`PY`, `TS`, etc.) instead of authentic background-transparent official SVG logos across file and command actions.
+- **Solution**: `languageSelector.ts` scans single-repo, monorepo, and polyglot workspaces across 14+ languages, probes local toolchains on `PATH`, recommends optimal stacks without defaulting to Python unnecessarily, flags missing toolchains rather than silently falling back to Python, and feeds native build/test/lint commands into `AgentCore`.

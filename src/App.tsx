@@ -53,6 +53,7 @@ import {
   type AuditEvent,
   type EvaluationRun,
   type ExecutionEnvironment,
+  type PermissionMode,
   type ProviderWithStatus,
   type QuestionAnswerItem,
   type ReasoningEffort,
@@ -245,11 +246,17 @@ export default function App() {
 
   // Dockable session panes
   const [activeRightPane, setActiveRightPane] = useState<DockPaneId | null>(null);
+  const activeRightPaneRef = useRef<DockPaneId | null>(null);
+  activeRightPaneRef.current = activeRightPane;
+  const [showAllSessionMessages, setShowAllSessionMessages] = useState(false);
+  const showAllSessionMessagesRef = useRef(false);
+  showAllSessionMessagesRef.current = showAllSessionMessages;
   const [activeEditorFile, setActiveEditorFile] = useState<string | null>(null);
 
   // Composer state (shared seamlessly across Home and Active Session)
   const [prompt, setPrompt] = useState('');
   const [runMode, setRunMode] = useState<'autonomous' | 'plan_only'>('autonomous');
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>('auto');
   const [selectedRole, setSelectedRole] = useState<AgentRole>('orchestrator');
   const [selectedModelOverride, setSelectedModelOverride] = useState('');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('auto');
@@ -507,20 +514,24 @@ export default function App() {
     }
   }, []);
 
-  const loadWorkspaceGit = useCallback(async (projectId: string, sessionId?: string) => {
+  const loadWorkspaceGit = useCallback(async (projectId: string, sessionId?: string, opts?: { includeDiff?: boolean }) => {
     try {
-      const res = await api.getWorkspaceGit(projectId, sessionId);
+      const res = await api.getWorkspaceGit(projectId, sessionId, opts);
       setGitState(res);
     } catch {
       setGitState(null);
     }
   }, []);
 
-  const loadSessionDetail = useCallback(async (sessionId: string) => {
+  const loadSessionDetail = useCallback(async (sessionId: string, opts?: { loadAll?: boolean }) => {
     try {
-      const detail = await api.getSession(sessionId);
+      const wantAll = Boolean(opts?.loadAll ?? showAllSessionMessagesRef.current);
+      const detail = await api.getSession(sessionId, { messageLimit: wantAll ? 'all' : 350 });
       setSessionDetail(detail);
       setSessions((prev) => prev.map((s) => (s.id === detail.session.id ? detail.session : s)));
+      if (detail.session.permissionMode) {
+        setPermissionMode(detail.session.permissionMode);
+      }
     } catch {
       // ignore transient error
     }
@@ -670,8 +681,22 @@ export default function App() {
   useEffect(() => {
     if (authPhase !== 'authenticated' || !activeProject) return;
     void loadWorkspaceFiles(activeProject.id, '.', activeWorktreeSessionId);
-    void loadWorkspaceGit(activeProject.id, activeWorktreeSessionId);
+    void loadWorkspaceGit(activeProject.id, activeWorktreeSessionId, {
+      includeDiff: activeRightPaneRef.current === 'review',
+    });
   }, [authPhase, activeProject?.id, activeWorktreeSessionId, loadWorkspaceFiles, loadWorkspaceGit]);
+
+  useEffect(() => {
+    if (authPhase === 'authenticated' && activeProject && activeRightPane === 'review') {
+      void loadWorkspaceGit(activeProject.id, activeWorktreeSessionId, { includeDiff: true });
+    }
+  }, [authPhase, activeProject?.id, activeWorktreeSessionId, activeRightPane, loadWorkspaceGit]);
+
+  // Reset full-history toggle when switching sessions
+  useEffect(() => {
+    setShowAllSessionMessages(false);
+    showAllSessionMessagesRef.current = false;
+  }, [activeSessionId]);
 
   // Load session detail ONLY when authenticated and activeSessionId changes
   useEffect(() => {
@@ -724,15 +749,12 @@ export default function App() {
 
   useEffect(() => {
     if (authPhase !== 'authenticated' || !activeSessionId || !isSessionRunning) return;
+    // SSE pushes live phase/message/file_activity events immediately; keep a light 12s safety sync only
     const id = window.setInterval(() => {
       void loadSessionDetail(activeSessionId);
-      if (activeProject) {
-        void loadWorkspaceGit(activeProject.id, activeSessionId);
-        void loadWorkspaceFiles(activeProject.id, currentDirRef.current || '.', activeSessionId);
-      }
-    }, 1500);
+    }, 12000);
     return () => window.clearInterval(id);
-  }, [authPhase, activeSessionId, isSessionRunning, activeProject, loadSessionDetail, loadWorkspaceGit, loadWorkspaceFiles]);
+  }, [authPhase, activeSessionId, isSessionRunning, loadSessionDetail]);
 
   // Global workspace keyboard shortcuts ONLY active when authenticated
   useEffect(() => {
@@ -900,6 +922,7 @@ export default function App() {
               projectId: activeProject.id,
               title,
               mode: runMode,
+              permissionMode,
               routingMode: activeProject.settings?.routingModeOverride || routingPolicy.mode,
               executionTarget: environment === 'worktree' ? 'worktree' : 'local',
             }
@@ -907,6 +930,7 @@ export default function App() {
               noProject: true,
               title,
               mode: runMode,
+              permissionMode,
               routingMode: routingPolicy.mode,
               executionTarget: 'local',
             }
@@ -920,6 +944,7 @@ export default function App() {
       await api.runSessionTurn(session.id, {
         prompt: dispatched,
         mode: runMode,
+        permissionMode,
         role: selectedRole,
         modelOverrideId: selectedModelOverride || null,
         reasoningEffort,
@@ -988,6 +1013,7 @@ export default function App() {
       await api.runSessionTurn(activeSessionId, {
         prompt: dispatched || undefined,
         mode: runMode,
+        permissionMode,
         role: selectedRole,
         modelOverrideId: selectedModelOverride || null,
         reasoningEffort,
@@ -2206,6 +2232,13 @@ export default function App() {
               onPromptChange={setPrompt}
               runMode={runMode}
               onRunModeChange={setRunMode}
+              permissionMode={permissionMode}
+              onPermissionModeChange={(mode) => {
+                setPermissionMode(mode);
+                if (activeSessionId) {
+                  void api.updateSession(activeSessionId, { permissionMode: mode }).catch(() => {});
+                }
+              }}
               selectedRole={selectedRole}
               onRoleChange={setSelectedRole}
               selectedModelOverride={selectedModelOverride}
@@ -2247,6 +2280,13 @@ export default function App() {
               questions={sessionDetail.questions ?? []}
               artifacts={sessionDetail.artifacts ?? []}
               subagents={sessionDetail.subagents}
+              totalMessageCount={sessionDetail.totalMessages}
+              hasEarlierMessages={sessionDetail.hasEarlierMessages}
+              onLoadEarlierMessages={() => {
+                setShowAllSessionMessages(true);
+                showAllSessionMessagesRef.current = true;
+                if (activeSessionId) void loadSessionDetail(activeSessionId, { loadAll: true });
+              }}
               backups={sessionDetail.backups}
               isRunning={isSessionRunning}
               gitState={gitState}
@@ -2257,6 +2297,13 @@ export default function App() {
               onPromptChange={setPrompt}
               runMode={runMode}
               onRunModeChange={setRunMode}
+              permissionMode={permissionMode}
+              onPermissionModeChange={(mode) => {
+                setPermissionMode(mode);
+                if (activeSessionId) {
+                  void api.updateSession(activeSessionId, { permissionMode: mode }).catch(() => {});
+                }
+              }}
               selectedRole={selectedRole}
               onRoleChange={setSelectedRole}
               selectedModelOverride={selectedModelOverride}
@@ -2306,12 +2353,21 @@ export default function App() {
                 await api.cancelSubagent(id);
                 if (activeSessionId) await loadSessionDetail(activeSessionId);
               }}
+              onRetrySubagent={async (id) => {
+                await api.retrySubagent(id);
+                notify('Retrying failed specialist on a fresh model.', 'info');
+                if (activeSessionId) await loadSessionDetail(activeSessionId);
+              }}
               onNavigateDir={(dir) => {
                 if (activeProject) void loadWorkspaceFiles(activeProject.id, dir, activeWorktreeSessionId);
               }}
               onRefreshWorkspaceFiles={scheduleWorkspaceFilesRefresh}
               onRefreshGit={() => {
-                if (activeProject) void loadWorkspaceGit(activeProject.id, activeWorktreeSessionId);
+                if (activeProject) {
+                  void loadWorkspaceGit(activeProject.id, activeWorktreeSessionId, {
+                    includeDiff: activeRightPaneRef.current === 'review',
+                  });
+                }
               }}
               onCreateCheckpoint={() => {
                 if (activeProject) void handleCreateCheckpoint(activeProject.id);
@@ -2333,7 +2389,9 @@ export default function App() {
               onSessionRefresh={() => {
                 if (activeSessionId) void loadSessionDetail(activeSessionId);
                 if (activeProject) {
-                  void loadWorkspaceGit(activeProject.id, activeWorktreeSessionId);
+                  void loadWorkspaceGit(activeProject.id, activeWorktreeSessionId, {
+                    includeDiff: activeRightPaneRef.current === 'review',
+                  });
                   scheduleWorkspaceFilesRefresh();
                 }
               }}

@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
   Bot,
   Check,
   CheckCircle2,
@@ -12,8 +13,11 @@ import {
   FileDiff,
   FolderTree,
   GitBranch,
+  GitMerge,
   ListChecks,
   Loader2,
+  Lock,
+  PanelRight,
   RotateCcw,
   Search,
   ShieldAlert,
@@ -38,15 +42,19 @@ import type {
   LiveProgressItem,
   LiveSessionSnapshot,
 } from '../api/ecosystemClient';
-import { FileTechIcon } from './ui/FileTechIcon';
+import { FileTechIcon, resolveTechIconId } from './ui/FileTechIcon';
 import {
   collectTurnArtifactIds,
   describeAntigravityStep,
   formatAgentError,
+  formatAgentErrorText,
   formatDurationSeconds,
+  getEarliestVisibleTimestampMs,
   groupMessagesIntoTurns,
   parseInlineTokens,
   parseMarkdownBlocks,
+  partitionArtifactsByTimeline,
+  partitionSubagentsByTimeline,
   type AntigravityStepCategory,
 } from '../utils/antigravityTimeline';
 
@@ -54,11 +62,21 @@ export type ConversationDensity = 'summary' | 'normal' | 'verbose';
 
 interface ActivityStreamProps {
   messages: SessionMessage[];
+  totalMessageCount?: number;
+  hasEarlierMessages?: boolean;
+  onLoadEarlierMessages?: () => void;
   pendingApprovals: ApprovalRequest[];
   artifacts?: ArtifactRecord[];
   activeArtifactId?: string | null;
   planSteps: PlanStep[];
   subagents: SubagentRun[];
+  mergeEvents?: Array<{
+    batchId: string;
+    summary: string;
+    changedFiles: string[];
+    passedChecks: number;
+    totalChecks: number;
+  }>;
   isRunning: boolean;
   currentPhase: ExecutionPhase;
   iterationCount: number;
@@ -76,6 +94,9 @@ interface ActivityStreamProps {
   onOpenReview?: () => void;
   onOpenArtifact?: (artifactId: string) => void;
   onInspectSubagent?: (subagentId: string) => void;
+  onCancelSubagent?: (subagentId: string) => Promise<void> | void;
+  onRetrySubagent?: (subagentId: string) => Promise<void> | void;
+  onOpenAgentsSidePane?: () => void;
   streamEndRef: React.RefObject<HTMLDivElement | null>;
 }
 
@@ -425,7 +446,7 @@ function ThoughtDisclosure({
     const base = startedAt ? new Date(startedAt).getTime() : Date.now();
     const tick = () => setElapsedMs(Math.max(100, Date.now() - base));
     tick();
-    const timer = window.setInterval(tick, 100);
+    const timer = window.setInterval(tick, 250);
     return () => window.clearInterval(timer);
   }, [active, startedAt, durationMs]);
 
@@ -521,7 +542,9 @@ function AntigravityStepRow({
           )}
 
           {step.clickableFile ? (
-            <FileTechIcon fileName={step.clickableFile} className="h-4 w-5 shrink-0" />
+            <FileTechIcon fileName={step.clickableFile} className="h-4 w-4 shrink-0" />
+          ) : resolveTechIconId('', '', step.target) !== 'file' ? (
+            <FileTechIcon actionTarget={step.target} className="h-4 w-4 shrink-0" />
           ) : (
             <StepIcon className="h-3.5 w-3.5 shrink-0 text-[var(--sx-text-muted)]" aria-hidden="true" />
           )}
@@ -703,13 +726,290 @@ function ErrorNotice({
   );
 }
 
+/**
+ * Antigravity / Claude Code / Manus inspired inline parallel subagent tree:
+ * displays live concurrent workers, owned folder scopes, real-time step progress,
+ * and the coordinator synthesis/merge state right inside the conversation stream.
+ */
+function ParallelSubagentsTree({
+  subagents,
+  mergeEvents = [],
+  onInspectSubagent,
+  onCancelSubagent,
+  onRetrySubagent,
+  onOpenAgentsSidePane,
+  onOpenFile,
+}: {
+  subagents: SubagentRun[];
+  mergeEvents?: Array<{
+    batchId: string;
+    summary: string;
+    changedFiles: string[];
+    passedChecks: number;
+    totalChecks: number;
+  }>;
+  onInspectSubagent?: (subagentId: string) => void;
+  onCancelSubagent?: (subagentId: string) => Promise<void> | void;
+  onRetrySubagent?: (subagentId: string) => Promise<void> | void;
+  onOpenAgentsSidePane?: () => void;
+  onOpenFile?: (relPath: string) => void;
+}) {
+  const [expandedMergeBatches, setExpandedMergeBatches] = useState<Record<string, boolean>>({});
+  if (subagents.length === 0) return null;
+
+  const mergeMap = new Map(mergeEvents.map((m) => [m.batchId, m]));
+  const groups: Array<{ batchKey: string; items: SubagentRun[] }> = [];
+  const groupIdx = new Map<string, number>();
+
+  for (const sub of subagents) {
+    const key = sub.batchId || `single_${sub.id}`;
+    const existing = groupIdx.get(key);
+    if (existing !== undefined) {
+      groups[existing].items.push(sub);
+    } else {
+      groupIdx.set(key, groups.length);
+      groups.push({ batchKey: key, items: [sub] });
+    }
+  }
+
+  // Hide superseded cancelled retries unless no non-cancelled worker remains in that batch
+  const activeOrRecent = groups
+    .map((g) => {
+      const nonSuperseded = g.items.filter(
+        (s) => !(s.status === 'cancelled' && (s.mergeSummary === 'Superseded by retry' || s.liveStep === 'Retried on fresh model' || s.mergeSummary === 'Automatically retried after transient error'))
+      );
+      return { ...g, items: nonSuperseded.length > 0 ? nonSuperseded : g.items };
+    })
+    .slice(-3);
+
+  return (
+    <div className="space-y-3" data-testid="subagent-parallel-tree">
+      {activeOrRecent.map((grp) => {
+        const runningCount = grp.items.filter((s) => s.status === 'running' || s.status === 'queued').length;
+        const doneCount = grp.items.filter((s) => s.status === 'completed').length;
+        const mergeEvent = mergeMap.get(grp.batchKey);
+        const mergeText = mergeEvent?.summary || grp.items.find((s) => s.mergeSummary)?.mergeSummary;
+        const unionChangedFiles =
+          mergeEvent?.changedFiles ??
+          Array.from(new Set(grp.items.flatMap((s) => s.changedFiles ?? [])));
+        const mergeExpanded = Boolean(expandedMergeBatches[grp.batchKey]);
+
+        // While actively running, keep the inline chat feed clean (full live tasks live in bottom Tasks running + right Agents side pane)
+        if (runningCount > 0) {
+          return (
+            <div
+              key={grp.batchKey}
+              className="flex items-center justify-between gap-2 rounded-[var(--sx-radius-md)] border border-[var(--sx-border-subtle)] bg-[var(--sx-panel)] px-3 py-2 text-xs"
+            >
+              <span className="inline-flex min-w-0 items-center gap-2 font-medium text-[var(--sx-text-primary)]">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--sx-info)]" aria-hidden="true" />
+                <span className="truncate">
+                  Parallel Agents · {runningCount} running ({grp.items.map((s) => s.title || s.role).join(', ')})
+                </span>
+              </span>
+              {onOpenAgentsSidePane && (
+                <button
+                  type="button"
+                  onClick={onOpenAgentsSidePane}
+                  className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--sx-border-subtle)] bg-[var(--sx-surface)] px-2 py-0.5 text-[11px] text-[var(--sx-text-secondary)] transition-colors hover:border-[var(--sx-border-strong)] hover:text-[var(--sx-text-primary)]"
+                >
+                  <PanelRight className="h-3 w-3" aria-hidden="true" />
+                  <span>View on side</span>
+                </button>
+              )}
+            </div>
+          );
+        }
+
+        return (
+          <div
+            key={grp.batchKey}
+            className="rounded-[var(--sx-radius-md)] border border-[var(--sx-border-subtle)] bg-[var(--sx-panel)] px-3.5 py-2.5"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-2 font-medium text-[var(--sx-text-primary)]">
+                <Bot className="h-3.5 w-3.5 text-[var(--sx-text-muted)]" aria-hidden="true" />
+                <span>
+                  {grp.items.length > 1
+                    ? `Parallel Subagents · ${grp.items.length} workers`
+                    : `Specialist Subagent · ${grp.items[0].title || grp.items[0].role.replace('_', ' ')}`}
+                </span>
+              </span>
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-[11px] text-[var(--sx-text-muted)] tabular-nums">
+                  {doneCount}/{grp.items.length} done
+                </span>
+                {onOpenAgentsSidePane && (
+                  <button
+                    type="button"
+                    onClick={onOpenAgentsSidePane}
+                    title="Inspect agents in side panel"
+                    className="inline-flex items-center gap-1 rounded border border-[var(--sx-border-subtle)] bg-[var(--sx-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--sx-text-secondary)] hover:border-[var(--sx-border-strong)] hover:text-[var(--sx-text-primary)]"
+                  >
+                    <PanelRight className="h-2.5 w-2.5" aria-hidden="true" />
+                    <span>Side panel</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-2.5 ml-1.5 space-y-2 border-l border-[var(--sx-border-subtle)] pl-3">
+              {grp.items.map((sub) => {
+                const isRunningSub = sub.status === 'running' || sub.status === 'queued';
+                const scopePreview = sub.lockedFiles.slice(0, 2).join(', ');
+                const conciseSummary =
+                  sub.status === 'failed'
+                    ? formatAgentErrorText(sub.outputSummary || 'Worker failed.')
+                    : sub.outputSummary
+                      ? sub.outputSummary.replace(/\s+/g, ' ').slice(0, 120)
+                      : sub.task;
+                return (
+                  <div
+                    key={sub.id}
+                    className="group rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-subtle)] bg-[var(--sx-surface)] px-3 py-2 transition-colors hover:border-[var(--sx-border-strong)]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onInspectSubagent?.(sub.id)}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
+                        {isRunningSub ? (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--sx-info)]" aria-hidden="true" />
+                        ) : sub.status === 'completed' ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--sx-success)]" aria-hidden="true" />
+                        ) : (
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--sx-danger)]" aria-hidden="true" />
+                        )}
+                        <span className="truncate text-[12.5px] font-medium text-[var(--sx-text-primary)]">
+                          {sub.title || sub.role.replace('_', ' ')}
+                        </span>
+                        {scopePreview && (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--sx-border-subtle)] bg-[var(--sx-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--sx-text-muted)]">
+                            <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                            {scopePreview}
+                          </span>
+                        )}
+                      </button>
+
+                      <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] text-[var(--sx-text-muted)] tabular-nums">
+                        {sub.stepCount !== undefined && (
+                          <span>
+                            {sub.stepCount}/{sub.maxSteps ?? 20}
+                          </span>
+                        )}
+                        {sub.durationMs !== undefined && sub.durationMs > 0 && (
+                          <span>{formatDurationSeconds(sub.durationMs)}</span>
+                        )}
+                        {isRunningSub && onCancelSubagent && (
+                          <button
+                            type="button"
+                            onClick={() => void onCancelSubagent(sub.id)}
+                            title="Stop subagent"
+                            className="inline-flex items-center gap-1 rounded border border-[var(--sx-border-strong)] px-1.5 py-0.5 text-[10px] text-[var(--sx-text-secondary)] hover:border-[var(--sx-danger)]/50 hover:text-[var(--sx-danger)]"
+                          >
+                            <Square className="h-2 w-2 fill-current" aria-hidden="true" />
+                            Stop
+                          </button>
+                        )}
+                        {sub.status === 'failed' && onRetrySubagent && (
+                          <button
+                            type="button"
+                            onClick={() => void onRetrySubagent(sub.id)}
+                            title="Retry subagent on a fresh model"
+                            className="inline-flex items-center gap-1 rounded border border-[var(--sx-border-strong)] px-1.5 py-0.5 text-[10px] text-[var(--sx-text-primary)] hover:bg-[var(--sx-hover)]"
+                          >
+                            <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
+                            Retry
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onInspectSubagent?.(sub.id)}
+                      className="mt-1 flex w-full items-center justify-between gap-2 text-left text-[11.5px] text-[var(--sx-text-secondary)]"
+                    >
+                      <span className="truncate font-mono">{conciseSummary}</span>
+                      <span className="shrink-0 font-mono text-[10px] text-[var(--sx-text-muted)]">
+                        {sub.modelId}
+                      </span>
+                    </button>
+                  </div>
+                );
+              })}
+
+              {/* Coordinator Synthesis / Merge Row */}
+              {mergeText && (
+                <div className="pt-0.5">
+                  <button
+                    type="button"
+                    aria-expanded={mergeExpanded}
+                    onClick={() =>
+                      setExpandedMergeBatches((prev) => ({ ...prev, [grp.batchKey]: !prev[grp.batchKey] }))
+                    }
+                    className="flex w-full items-center justify-between gap-2 rounded-[var(--sx-radius-xs)] px-2 py-1 text-left text-[11.5px] text-[var(--sx-text-secondary)] transition-colors hover:bg-[var(--sx-hover)]/60 hover:text-[var(--sx-text-primary)]"
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-1.5">
+                      <GitMerge className="h-3.5 w-3.5 shrink-0 text-[var(--sx-success)]" aria-hidden="true" />
+                      <span className="truncate">{mergeText}</span>
+                    </span>
+                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--sx-text-muted)]">
+                      {mergeExpanded ? 'Hide' : 'Details'}
+                    </span>
+                  </button>
+
+                  {mergeExpanded && (
+                    <div className="mt-1.5 space-y-1.5 rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-subtle)] bg-[var(--sx-canvas)] p-2.5 text-[11.5px]">
+                      {unionChangedFiles.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="text-[10.5px] text-[var(--sx-text-muted)]">Merged files:</span>
+                          {unionChangedFiles.slice(0, 12).map((f) => (
+                            <button
+                              key={f}
+                              type="button"
+                              onClick={() => onOpenFile?.(f)}
+                              className="rounded border border-[var(--sx-border-subtle)] bg-[var(--sx-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--sx-text-primary)] hover:border-[var(--sx-border-strong)]"
+                            >
+                              {f}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {grp.items.map((w) => (
+                        <div key={w.id} className="text-[11px] text-[var(--sx-text-secondary)]">
+                          <span className="font-medium text-[var(--sx-text-primary)]">
+                            {w.title || w.role.replace('_', ' ')}:
+                          </span>{' '}
+                          {w.status === 'failed'
+                            ? formatAgentErrorText(w.outputSummary || 'Worker failed.')
+                            : w.outputSummary.slice(0, 220)}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export const ActivityStream: React.FC<ActivityStreamProps> = ({
   messages,
+  totalMessageCount,
+  hasEarlierMessages = false,
+  onLoadEarlierMessages,
   pendingApprovals,
   artifacts = [],
   activeArtifactId = null,
   planSteps,
   subagents,
+  mergeEvents = [],
   isRunning,
   currentPhase,
   iterationCount,
@@ -726,11 +1026,19 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
   onOpenReview,
   onOpenArtifact,
   onInspectSubagent,
+  onCancelSubagent,
+  onRetrySubagent,
+  onOpenAgentsSidePane,
   streamEndRef,
 }) => {
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [activityLogOpen, setActivityLogOpen] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [showAllLocalTurns, setShowAllLocalTurns] = useState(false);
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const isPinnedToBottomRef = useRef(true);
+  const lastUserMsgIdRef = useRef<string | null>(null);
 
   const artifactsById = useMemo(() => new Map(artifacts.map((a) => [a.id, a])), [artifacts]);
   const turns = useMemo(() => groupMessagesIntoTurns(messages), [messages]);
@@ -751,18 +1059,44 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
     return map;
   }, [turns, artifactsById]);
 
-  const attachedArtifactIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const list of turnArtifactsByTurnId.values()) {
-      for (const art of list) ids.add(art.id);
-    }
-    return ids;
-  }, [turnArtifactsByTurnId]);
+  const visibleTurns = useMemo(
+    () => (showAllLocalTurns || turns.length <= 16 ? turns : turns.slice(-14)),
+    [turns, showAllLocalTurns]
+  );
 
-  // Only surface artifacts that aren't already anchored to a specific turn
-  const unattachedArtifacts = useMemo(
-    () => artifacts.filter((a) => !attachedArtifactIds.has(a.id)),
-    [artifacts, attachedArtifactIds]
+  const earliestVisibleTsMs = useMemo(
+    () => getEarliestVisibleTimestampMs(visibleTurns),
+    [visibleTurns]
+  );
+
+  const { earlierUnattachedArtifacts, bottomUnattachedArtifacts } = useMemo(() => {
+    const visibleTurnIds = new Set(visibleTurns.map((t) => t.id));
+    const visibleAttached = new Set<string>();
+    const earlierHiddenAttached = new Set<string>();
+    for (const [turnId, list] of turnArtifactsByTurnId.entries()) {
+      for (const art of list) {
+        if (visibleTurnIds.has(turnId)) {
+          visibleAttached.add(art.id);
+        } else {
+          earlierHiddenAttached.add(art.id);
+        }
+      }
+    }
+    const res = partitionArtifactsByTimeline({
+      artifacts,
+      visibleAttachedArtifactIds: visibleAttached,
+      earlierHiddenAttachedArtifactIds: earlierHiddenAttached,
+      earliestVisibleTsMs,
+    });
+    return {
+      earlierUnattachedArtifacts: res.earlier,
+      bottomUnattachedArtifacts: res.bottom,
+    };
+  }, [artifacts, turnArtifactsByTurnId, visibleTurns, earliestVisibleTsMs]);
+
+  const { earlier: earlierSubagents, tail: tailSubagents } = useMemo(
+    () => partitionSubagentsByTimeline({ subagents, earliestVisibleTsMs }),
+    [subagents, earliestVisibleTsMs]
   );
 
   // Show only currently in-progress live file/tool activities so completed items don't duplicate persisted rows
@@ -793,6 +1127,51 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
 
   const latestProgressSummary = liveProgress[liveProgress.length - 1]?.summary;
 
+  // Smart sticky scroll: follow live updates ONLY when the user stays near the bottom;
+  // whenever the user scrolls up to read history, never yank them back down.
+  const handleContainerScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom > 80) {
+      isPinnedToBottomRef.current = false;
+      setShowJumpToBottom(true);
+    } else if (distanceFromBottom <= 36) {
+      isPinnedToBottomRef.current = true;
+      setShowJumpToBottom(false);
+    }
+  };
+
+  const scrollToLatest = (smooth = true) => {
+    const el = scrollContainerRef.current;
+    isPinnedToBottomRef.current = true;
+    setShowJumpToBottom(false);
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    }
+  };
+
+  useEffect(() => {
+    const latestUser = [...messages].reverse().find((m) => m.role === 'user');
+    if (latestUser && latestUser.id !== lastUserMsgIdRef.current) {
+      lastUserMsgIdRef.current = latestUser.id;
+      isPinnedToBottomRef.current = true;
+      setShowJumpToBottom(false);
+    }
+    if (!isPinnedToBottomRef.current) return;
+    const el = scrollContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [
+    messages,
+    pendingApprovals.length,
+    streamingAnswer?.text,
+    streamingThought?.text,
+    liveFileActivities.length,
+    subagents.length,
+  ]);
+
   const handleCopyMessage = (id: string, text: string) => {
     void navigator.clipboard?.writeText(text);
     setCopiedMsgId(id);
@@ -800,7 +1179,12 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-7">
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleContainerScroll}
+        className="flex-1 overflow-y-auto px-4 py-6 sm:px-7"
+      >
       <div className="mx-auto max-w-[760px] space-y-6">
         {/* Antigravity Task Progress Checklist (when plan exists) */}
         {planSteps.length > 0 && (
@@ -839,28 +1223,48 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
           </div>
         )}
 
-        {/* Active Subagent Strip */}
-        {subagents.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2">
-            {subagents.slice(0, 4).map((sub) => (
-              <button
-                key={sub.id}
-                type="button"
-                onClick={() => onInspectSubagent?.(sub.id)}
-                className="inline-flex items-center gap-2 rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-subtle)] bg-[var(--sx-panel)] px-2.5 py-1.5 text-xs text-[var(--sx-text-secondary)] transition-colors hover:border-[var(--sx-border-strong)] hover:text-[var(--sx-text-primary)]"
-              >
-                {sub.status === 'running' ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--sx-info)]" aria-hidden="true" />
-                ) : (
-                  <Bot className="h-3.5 w-3.5 text-[var(--sx-text-muted)]" aria-hidden="true" />
-                )}
-                <span className="font-medium capitalize text-[var(--sx-text-primary)]">
-                  {sub.role.replace('_', ' ')}
-                </span>
-                <span className="font-mono text-[10.5px] text-[var(--sx-text-muted)]">{sub.status}</span>
-              </button>
+        {/* Pagination / Collapse Bar for Huge Long-Running Sessions */}
+        {(hasEarlierMessages || (!showAllLocalTurns && turns.length > 16)) && (
+          <div className="flex items-center justify-center">
+            <button
+              type="button"
+              onClick={() => {
+                setShowAllLocalTurns(true);
+                if (hasEarlierMessages) onLoadEarlierMessages?.();
+              }}
+              className="rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-subtle)] bg-[var(--sx-panel)] px-3 py-1 text-[11.5px] text-[var(--sx-text-secondary)] transition-colors hover:border-[var(--sx-border-strong)] hover:text-[var(--sx-text-primary)]"
+            >
+              {hasEarlierMessages
+                ? `Show earlier history (${totalMessageCount ? `${messages.length} of ${totalMessageCount} messages loaded` : 'load full session'})`
+                : `Show ${turns.length - 14} earlier turns`}
+            </button>
+          </div>
+        )}
+
+        {/* Earlier historical artifacts & subagent runs stay anchored above collapsed/recent turns */}
+        {earlierUnattachedArtifacts.length > 0 && onOpenArtifact && (
+          <div data-testid="earlier-artifacts" className="space-y-2">
+            {earlierUnattachedArtifacts.map((artifact) => (
+              <ArtifactCard
+                key={artifact.id}
+                artifact={artifact}
+                isActive={activeArtifactId === artifact.id}
+                onOpen={onOpenArtifact}
+              />
             ))}
           </div>
+        )}
+
+        {earlierSubagents.length > 0 && (
+          <ParallelSubagentsTree
+            subagents={earlierSubagents}
+            mergeEvents={mergeEvents}
+            onInspectSubagent={onInspectSubagent}
+            onCancelSubagent={onCancelSubagent}
+            onRetrySubagent={onRetrySubagent}
+            onOpenAgentsSidePane={onOpenAgentsSidePane}
+            onOpenFile={onOpenFile}
+          />
         )}
 
         {/* Empty Thread Prompt Hint */}
@@ -875,8 +1279,8 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
           </div>
         ) : (
           <div className="space-y-6">
-            {turns.map((turn, turnIdx) => {
-              const isLastTurn = turnIdx === turns.length - 1;
+            {visibleTurns.map((turn, turnIdx, activeTurns) => {
+              const isLastTurn = turnIdx === activeTurns.length - 1;
 
               // In summary density, cluster consecutive read-only analysis/search steps cleanly
               const groupedItems: Array<
@@ -896,7 +1300,7 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
                   const isReadOnlyTool =
                     m.role === 'tool' &&
                     m.toolSuccess !== false &&
-                    ['read_file', 'list_files', 'search_code', 'git_status', 'git_log', 'git_diff'].includes(
+                    ['read_file', 'read_files', 'list_files', 'search_code', 'git_status', 'git_log', 'git_diff'].includes(
                       m.toolName ?? ''
                     );
                   if (isReadOnlyTool) {
@@ -1085,6 +1489,19 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
               );
             })}
 
+            {/* Active or Recent Parallel Subagents Tree (visible right above live work & composer) */}
+            {tailSubagents.length > 0 && (
+              <ParallelSubagentsTree
+                subagents={tailSubagents}
+                mergeEvents={mergeEvents}
+                onInspectSubagent={onInspectSubagent}
+                onCancelSubagent={onCancelSubagent}
+                onRetrySubagent={onRetrySubagent}
+                onOpenAgentsSidePane={onOpenAgentsSidePane}
+                onOpenFile={onOpenFile}
+              />
+            )}
+
             {/* Live Antigravity Execution Tail (Active Turn Only — Zero Duplicate Boxes) */}
             {(isRunning || showLiveStreamingAnswer) && (
               <div className="space-y-2.5 pt-1" aria-live="polite">
@@ -1113,7 +1530,12 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
                             className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--sx-text-secondary)]"
                             aria-hidden="true"
                           />
-                          <FileTechIcon fileName={act.fileName} language={act.language} className="h-4 w-5 shrink-0" />
+                          <FileTechIcon
+                            fileName={act.fileName}
+                            language={act.language}
+                            actionTarget={act.relativePath}
+                            className="h-4 w-4 shrink-0"
+                          />
                           <span className="shrink-0 text-[var(--sx-text-secondary)]">
                             {LIVE_OP_LABELS[act.operation] ?? 'Working on'}
                           </span>
@@ -1231,10 +1653,10 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
               </div>
             )}
 
-            {/* Unattached artifacts (not referenced by any turn tool message) */}
-            {unattachedArtifacts.length > 0 && onOpenArtifact && (
+            {/* Unattached artifacts belonging to or newer than the visible tail */}
+            {bottomUnattachedArtifacts.length > 0 && onOpenArtifact && (
               <div className="space-y-2 pt-1">
-                {unattachedArtifacts.map((artifact) => (
+                {bottomUnattachedArtifacts.map((artifact) => (
                   <ArtifactCard
                     key={artifact.id}
                     artifact={artifact}
@@ -1265,6 +1687,18 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
         )}
         <div ref={streamEndRef} />
       </div>
+      </div>
+
+      {showJumpToBottom && (
+        <button
+          type="button"
+          onClick={() => scrollToLatest(true)}
+          className="absolute right-5 bottom-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-[var(--sx-border-strong)] bg-[var(--sx-panel)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--sx-text-primary)] shadow-md transition-colors hover:bg-[var(--sx-hover)]"
+        >
+          <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>{isRunning ? 'Live output' : 'Scroll to latest'}</span>
+        </button>
+      )}
     </div>
   );
 };

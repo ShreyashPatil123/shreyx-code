@@ -107,8 +107,35 @@ export class OpenAICompatibleAdapter implements ModelProviderAdapter {
     };
 
     const isGroq = base.hostname.includes('groq.com');
-    if (isGroq && /gpt-oss/i.test(request.model.modelId) && request.reasoningEffort) {
+    const isNativeOpenAI = base.hostname.includes('openai.com');
+    const isOpenRouter = base.hostname.includes('openrouter.ai');
+    const isNim = base.hostname.includes('nvidia.com');
+    let appliedOptionalReasoningParam = false;
+
+    if (
+      request.reasoningEffort &&
+      ((isGroq && /gpt-oss|qwen/i.test(request.model.modelId)) ||
+        (isNativeOpenAI && /(?:^|[-_/])(o1|o3|o4)\b|gpt-5/i.test(request.model.modelId)))
+    ) {
       body.reasoning_effort = request.reasoningEffort;
+      appliedOptionalReasoningParam = true;
+    } else if (isOpenRouter && request.reasoningEffort && request.model.capabilities.reasoning) {
+      body.reasoning = {
+        effort:
+          request.reasoningEffort === 'high'
+            ? 'high'
+            : request.reasoningEffort === 'medium'
+              ? 'medium'
+              : 'low',
+      };
+      appliedOptionalReasoningParam = true;
+    } else if (
+      request.reasoningEffort === 'low' &&
+      (isNim || (!isGroq && !isNativeOpenAI && !isOpenRouter)) &&
+      /deepseek|qwen|kimi|nemotron|glm|step/i.test(request.model.modelId)
+    ) {
+      body.chat_template_kwargs = { enable_thinking: false };
+      appliedOptionalReasoningParam = true;
     }
     if (request.tools && request.tools.length > 0 && request.model.capabilities.toolCalling) {
       body.tools = request.tools.map((t) => ({
@@ -136,11 +163,14 @@ export class OpenAICompatibleAdapter implements ModelProviderAdapter {
     }
 
     const isSlowModel = isSlowOrReasoningModel(request.model.modelId, request.model.capabilities);
-    const requestTimeoutMs = isSlowModel
-      ? 150_000
-      : request.reasoningEffort === 'low'
-        ? 90_000
-        : 150_000;
+    const requestTimeoutMs =
+      request.reasoningEffort === 'low'
+        ? isSlowModel
+          ? 95_000
+          : 60_000
+        : isSlowModel
+          ? 140_000
+          : 120_000;
     const timeoutSignal = AbortSignal.timeout(requestTimeoutMs);
     const combinedSignal =
       request.signal && typeof AbortSignal.any === 'function'
@@ -175,14 +205,41 @@ export class OpenAICompatibleAdapter implements ModelProviderAdapter {
     }
 
     if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      const retryAfter = res.headers.get('retry-after');
-      const retryHint = retryAfter && /^\d+(?:\.\d+)?$/.test(retryAfter.trim()) ? ` (retry after ${retryAfter.trim()}s)` : '';
-      throw new Error(
-        redactSecrets(
-          `Provider "${request.provider.name}" (model "${request.model.modelId}") returned HTTP ${res.status}${retryHint}: ${errText.slice(0, 360)}`
+      let errText = await res.text().catch(() => '');
+      if (
+        res.status === 400 &&
+        appliedOptionalReasoningParam &&
+        /chat_template_kwargs|reasoning_effort|\breasoning\b|extra[_\s-]?forbidden|unrecognized|unknown field|additional properties/i.test(
+          errText
         )
-      );
+      ) {
+        delete body.chat_template_kwargs;
+        delete body.reasoning;
+        delete body.reasoning_effort;
+        try {
+          res = await fetch(endpoint, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(body),
+            signal: combinedSignal,
+          });
+        } catch (retryErr) {
+          throw normalizeTimeoutError(retryErr);
+        }
+        if (!res.ok) {
+          errText = await res.text().catch(() => '');
+        }
+      }
+      if (!res.ok) {
+        const retryAfter = res.headers.get('retry-after');
+        const retryHint =
+          retryAfter && /^\d+(?:\.\d+)?$/.test(retryAfter.trim()) ? ` (retry after ${retryAfter.trim()}s)` : '';
+        throw new Error(
+          redactSecrets(
+            `Provider "${request.provider.name}" (model "${request.model.modelId}") returned HTTP ${res.status}${retryHint}: ${errText.slice(0, 360)}`
+          )
+        );
+      }
     }
 
     const contentType = (res.headers.get('content-type') || '').toLowerCase();

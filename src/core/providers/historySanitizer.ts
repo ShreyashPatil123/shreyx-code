@@ -501,7 +501,8 @@ function shrinkOversizedToolCallArgs(msg: CanonicalMessage, maxFieldChars = 320)
  */
 export function compactLoopMessages(
   messages: CanonicalMessage[],
-  maxTokenBudget: number
+  maxTokenBudget: number,
+  options?: { keepFreshCount?: number }
 ): { messages: CanonicalMessage[]; compacted: boolean; estimatedTokens: number } {
   const calcTotal = (arr: CanonicalMessage[]) => arr.reduce((sum, m) => sum + estimateCanonicalMessageTokens(m), 0);
   const initialTokens = calcTotal(messages);
@@ -529,8 +530,10 @@ export function compactLoopMessages(
   }
 
   // Pass 1: Trim bulky completed tool-call arguments (like create_artifact / write_file) and older tool outputs
-  const keepFreshCount = Math.min(4, messages.length);
+  const desiredFresh = options?.keepFreshCount ?? (maxTokenBudget >= 12_000 ? 12 : 4);
+  const keepFreshCount = Math.min(desiredFresh, messages.length);
   const cutoffIdx = Math.max(1, messages.length - keepFreshCount);
+  const oldToolMaxChars = maxTokenBudget >= 12_000 ? 720 : 360;
   let compacted = false;
 
   const trimmed: CanonicalMessage[] = messages.map((msg, idx) => {
@@ -540,11 +543,11 @@ export function compactLoopMessages(
       if (changed) compacted = true;
       return compactMsg;
     }
-    if (idx < cutoffIdx && msg.role === 'tool' && msg.content.length > 420) {
+    if (idx < cutoffIdx && msg.role === 'tool' && msg.content.length > oldToolMaxChars + 60) {
       compacted = true;
       return {
         ...msg,
-        content: `${msg.content.slice(0, 360)}\n...[trimmed ${msg.content.length - 360} chars from earlier step]`,
+        content: `${msg.content.slice(0, oldToolMaxChars)}\n...[trimmed ${msg.content.length - oldToolMaxChars} chars from earlier step]`,
       };
     }
     return msg;
@@ -557,9 +560,16 @@ export function compactLoopMessages(
 
   // Pass 2: Collapse older middle turns (index 1 .. safeTailStart-1) into one concise progress summary
   // Find a safe tail boundary that never starts on a `tool` message
-  let tailStart = Math.max(1, trimmed.length - 4);
+  let tailStart = Math.max(1, trimmed.length - Math.min(keepFreshCount, Math.max(4, trimmed.length - 1)));
   while (tailStart > 1 && trimmed[tailStart]?.role === 'tool') {
     tailStart--;
+  }
+  // If keeping full keepFreshCount leaves little middle or still blows budget, tighten back toward 4
+  if (tailStart <= 1 && trimmed.length > 6) {
+    tailStart = Math.max(1, trimmed.length - 4);
+    while (tailStart > 1 && trimmed[tailStart]?.role === 'tool') {
+      tailStart--;
+    }
   }
   if (tailStart <= 1) {
     // Still trim the largest tool message or oversized prompt even in the tail if a single turn blew the budget
@@ -590,7 +600,7 @@ export function compactLoopMessages(
     if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
       summaryLines.push(`- Called tools: ${m.toolCalls.map((t) => t.name).join(', ')}`);
     } else if (m.role === 'tool') {
-      summaryLines.push(`- ${m.toolName ?? 'tool'} result: ${m.content.replace(/\s+/g, ' ').slice(0, 160)}`);
+      summaryLines.push(`- ${m.toolName ?? 'tool'} result: ${m.content.replace(/\s+/g, ' ').slice(0, 180)}`);
     } else if (m.content.trim()) {
       summaryLines.push(`- ${m.role}: ${m.content.replace(/\s+/g, ' ').slice(0, 180)}`);
     }
@@ -599,11 +609,20 @@ export function compactLoopMessages(
   const summaryMsg: CanonicalMessage = {
     role: 'user',
     content: `[Compacted ${middle.length} earlier loop steps to stay within provider token limit]\n${summaryLines
-      .slice(-14)
+      .slice(-18)
       .join('\n')}`,
   };
 
-  const result = [head, summaryMsg, ...tail];
+  let result = [head, summaryMsg, ...tail];
+  if (calcTotal(result) > maxTokenBudget && tail.length > 4) {
+    let tightTailStart = Math.max(1, trimmed.length - 4);
+    while (tightTailStart > 1 && trimmed[tightTailStart]?.role === 'tool') {
+      tightTailStart--;
+    }
+    if (tightTailStart > 1) {
+      result = [head, summaryMsg, ...trimmed.slice(tightTailStart)];
+    }
+  }
   return { messages: result, compacted: true, estimatedTokens: calcTotal(result) };
 }
 

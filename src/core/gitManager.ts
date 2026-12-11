@@ -192,6 +192,9 @@ export async function getGitCommitIdentity(workspaceRoot: string): Promise<{
   };
 }
 
+const NOISY_UNTRACKED_PATTERN =
+  /(^|\/)(node_modules|\.venv|venv|__pycache__|\.next|\.nuxt|\.pytest_cache|\.mypy_cache|\.ruff_cache|target|\.gradle|\.dart_tool)(\/|$)/i;
+
 export async function getGitStatus(workspaceRoot: string): Promise<GitStatusSummary> {
   if (!fs.existsSync(workspaceRoot) || !isGitDirectory(workspaceRoot)) {
     return {
@@ -214,7 +217,21 @@ export async function getGitStatus(workspaceRoot: string): Promise<GitStatusSumm
   try {
     const [branch, statusRes, remoteListRes, lastLogRes, identity] = await Promise.all([
       resolveCurrentBranchName(workspaceRoot),
-      runGit(workspaceRoot, ['status', '--porcelain', '-uall']),
+      runGit(workspaceRoot, [
+        'status',
+        '--porcelain',
+        '-unormal',
+        '--',
+        '.',
+        ':!node_modules',
+        ':!.venv',
+        ':!venv',
+        ':!__pycache__',
+        ':!.next',
+        ':!.nuxt',
+        ':!dist',
+        ':!target',
+      ]),
       runGit(workspaceRoot, ['remote', '-v']).catch(() => ({ stdout: '', stderr: '' })),
       runGit(workspaceRoot, ['log', '-n', '1', '--pretty=format:%h%x09%an%x09%ad%x09%s', '--date=short']).catch(() => ({
         stdout: '',
@@ -233,7 +250,9 @@ export async function getGitStatus(workspaceRoot: string): Promise<GitStatusSumm
       const y = line[1];
       const file = line.slice(3).trim();
       if (x === '?' && y === '?') {
-        untracked.push(file);
+        if (!NOISY_UNTRACKED_PATTERN.test(file)) {
+          untracked.push(file);
+        }
       } else {
         if (x && x !== ' ') staged.push(file);
         if (y && y !== ' ') modified.push(file);
@@ -325,7 +344,7 @@ function buildUntrackedFileDiff(workspaceRoot: string, relPath: string): string 
 export async function getGitDiff(
   workspaceRoot: string,
   filePath?: string,
-  options?: { stagedOnly?: boolean; includeUntracked?: boolean }
+  options?: { stagedOnly?: boolean; includeUntracked?: boolean; maxBytes?: number }
 ): Promise<string> {
   if (!isGitDirectory(workspaceRoot)) {
     return 'Workspace is not initialized as a Git repository.';
@@ -333,19 +352,20 @@ export async function getGitDiff(
   try {
     const safeFile = filePath ? sanitizeRepoRelativePaths(workspaceRoot, [filePath])[0] : undefined;
     const status = await getGitStatus(workspaceRoot);
+    const maxBytes = options?.maxBytes ?? (safeFile ? 2 * 1024 * 1024 : 512 * 1024);
 
     const chunks: string[] = [];
     if (options?.stagedOnly) {
       const args = ['diff', '--cached', '--no-color'];
       if (safeFile) args.push('--', safeFile);
       const { stdout } = await runGit(workspaceRoot, args);
-      if (stdout.trim()) chunks.push(stdout.trimEnd());
+      if (stdout.trim()) chunks.push(stdout.trimEnd().slice(0, maxBytes));
     } else if (status.hasCommits) {
       // Combined working tree + staged diff against HEAD so Review pane reflects all changes accurately
       const args = ['diff', 'HEAD', '--no-color'];
       if (safeFile) args.push('--', safeFile);
       const { stdout } = await runGit(workspaceRoot, args);
-      if (stdout.trim()) chunks.push(stdout.trimEnd());
+      if (stdout.trim()) chunks.push(stdout.trimEnd().slice(0, maxBytes));
     } else {
       // Unborn repository (no commits yet): combine staged (--cached) and unstaged diffs
       const cachedArgs = ['diff', '--cached', '--no-color'];
@@ -358,8 +378,8 @@ export async function getGitDiff(
         runGit(workspaceRoot, cachedArgs).catch(() => ({ stdout: '', stderr: '' })),
         runGit(workspaceRoot, unstagedArgs).catch(() => ({ stdout: '', stderr: '' })),
       ]);
-      if (cachedRes.stdout.trim()) chunks.push(cachedRes.stdout.trimEnd());
-      if (unstagedRes.stdout.trim()) chunks.push(unstagedRes.stdout.trimEnd());
+      if (cachedRes.stdout.trim()) chunks.push(cachedRes.stdout.trimEnd().slice(0, maxBytes));
+      if (unstagedRes.stdout.trim()) chunks.push(unstagedRes.stdout.trimEnd().slice(0, maxBytes));
     }
 
     // Include synthetic unified diffs for untracked text files so new files are immediately reviewable

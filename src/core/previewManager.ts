@@ -7,6 +7,7 @@ import {
   evaluateCommandPolicy,
   parseSafeCommandSegments,
   redactSecrets,
+  resolveSpawnTarget,
   resolveWorkspacePath,
   validateProjectEnvVars,
 } from './sandbox';
@@ -440,10 +441,12 @@ export class PreviewServerManager {
       waitPath,
     };
 
-    const child = spawn(seg.binary, seg.args, {
+    const spawnTarget = resolveSpawnTarget(seg.binary, seg.args);
+    const child = spawn(spawnTarget.command, spawnTarget.args, {
       cwd: resolvedCwd,
       env: execEnv,
       shell: false,
+      windowsHide: spawnTarget.windowsHide,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     entry.child = child;

@@ -19,12 +19,24 @@ import { ToolEngine } from './src/core/toolEngine';
 import { AgentCore, type AgentEvent } from './src/core/agentCore';
 import { SubagentOrchestrator } from './src/core/orchestrator';
 import { discoverMultiFolderContext } from './src/core/contextEngine';
+import { detectInstalledToolchainsAsync } from './src/core/languageSelector';
 import {
   previewServerManager,
   rewritePreviewHtml,
   rewritePreviewJs,
   validatePreviewPort,
 } from './src/core/previewManager';
+import {
+  closeBrowserSession,
+  getBrowserControlMode,
+  getCachedBrowserFrame,
+  openBrowserUrl,
+  performManualBrowserInput,
+  refreshBrowserFrame,
+  resizeBrowserViewport,
+  setBrowserControlMode,
+} from './src/core/browser/agentBrowser';
+import { transcribeAudioBase64 } from './src/core/stt/speechService';
 import {
   createGitCheckpoint,
   createGitWorktree,
@@ -116,6 +128,9 @@ toolEngine.setResearchService(webResearch);
 const agentCore = new AgentCore(db, registry, toolEngine);
 agentCore.setPluginContextProvider(() => pluginService.getActivePluginContext());
 const orchestrator = new SubagentOrchestrator(db, registry, toolEngine);
+agentCore.setOrchestrator(orchestrator);
+// Warm toolchain cache asynchronously on startup so first agent turns never block on 33 sync `where` calls
+void detectInstalledToolchainsAsync().catch(() => {});
 
 // Capture agent errors, completions, failovers, and tool/test executions into persistent diagnostic log
 agentCore.on('agent_event', (evt: AgentEvent) => {
@@ -177,7 +192,10 @@ agentCore.on('agent_event', (evt: AgentEvent) => {
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '2mb' }));
+  app.use((req, res, next) => {
+    const limit = req.path === '/api/stt/transcribe' ? '12mb' : '2mb';
+    express.json({ limit })(req, res, next);
+  });
 
   // Capture API errors and key manual-test actions into data/shreyx-debug.log
   app.use('/api', (req, res, next) => {
@@ -420,19 +438,41 @@ async function startServer() {
   app.get('/api/workspace/git', async (req, res) => {
     const projectId = String(req.query.projectId ?? '');
     const sessionId = req.query.sessionId ? String(req.query.sessionId) : undefined;
+    const includeDiff = req.query.includeDiff !== 'false';
     const target = resolveActiveProjectRoot(projectId || undefined, sessionId);
     if (!target) {
       res.status(404).json({ error: 'Project not found.' });
       return;
     }
-    const [status, diff, log, branches] = await Promise.all([
+    const [status, log, branches] = await Promise.all([
       getGitStatus(target.activeRoot),
-      getGitDiff(target.activeRoot),
       getGitLog(target.activeRoot, 20),
       listGitBranches(target.activeRoot),
     ]);
+    const trackedChangeCount = status.modified.length + status.staged.length;
+    const diff =
+      includeDiff && trackedChangeCount <= 60 && status.untracked.length <= 150
+        ? await getGitDiff(target.activeRoot, undefined, { maxBytes: 350 * 1024 })
+        : '';
     const checkpoints = listLocalSnapshots(target.project.id);
     res.json({ status, diff, log, branches, checkpoints });
+  });
+
+  app.get('/api/workspace/git/diff', async (req, res) => {
+    const projectId = String(req.query.projectId ?? '');
+    const sessionId = req.query.sessionId ? String(req.query.sessionId) : undefined;
+    const relPath = String(req.query.path ?? '').trim();
+    const target = resolveActiveProjectRoot(projectId || undefined, sessionId);
+    if (!target) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
+    if (!relPath) {
+      res.status(400).json({ error: 'Query parameter "path" is required.' });
+      return;
+    }
+    const diff = await getGitDiff(target.activeRoot, relPath, { maxBytes: 2 * 1024 * 1024 });
+    res.json({ path: relPath, diff });
   });
 
   app.post('/api/workspace/checkpoint', async (req, res) => {
@@ -1012,7 +1052,7 @@ async function startServer() {
 
   app.post('/api/sessions', async (req, res) => {
     try {
-      const { projectId, noProject, title, mode, routingMode, executionTarget } = req.body ?? {};
+      const { projectId, noProject, title, mode, permissionMode, routingMode, executionTarget } = req.body ?? {};
       const useNoProject =
         noProject === true ||
         projectId === NO_PROJECT_WORKSPACE_ID ||
@@ -1061,10 +1101,16 @@ async function startServer() {
           ? mode
           : targetProject.settings?.defaultRunMode ?? 'autonomous';
 
+      const effectivePermissionMode =
+        permissionMode === 'default' || permissionMode === 'turbo' || permissionMode === 'auto'
+          ? permissionMode
+          : 'auto';
+
       const session = db.createSession({
         projectId: targetProject.id,
         title: String(title ?? (isScratchpad ? 'Direct Chat' : 'New Engineering Session')),
         mode: effectiveMode,
+        permissionMode: effectivePermissionMode,
         routingMode: (routingMode as RoutingMode | undefined) ?? targetProject.settings?.routingModeOverride ?? undefined,
         executionTarget: finalTarget,
         worktreePath,
@@ -1082,9 +1128,15 @@ async function startServer() {
       res.status(404).json({ error: 'Session not found.' });
       return;
     }
+    const rawLimit = String(req.query.messageLimit ?? '350').trim().toLowerCase();
+    const totalMessages = db.countMessages(session.id);
+    const limit = rawLimit === 'all' ? undefined : Math.max(50, Math.min(2000, Number(rawLimit) || 350));
+    const messages = db.listMessages(session.id, limit ? { limit } : undefined);
     res.json({
       session,
-      messages: db.listMessages(session.id),
+      messages,
+      totalMessages,
+      hasEarlierMessages: Boolean(limit && totalMessages > messages.length),
       approvals: db.listApprovals(session.id),
       questions: db.listQuestionRequests(session.id),
       artifacts: db.listArtifacts({ sessionId: session.id }),
@@ -1175,7 +1227,7 @@ async function startServer() {
 
   app.post('/api/sessions/:id/run', async (req, res) => {
     const sessionId = req.params.id;
-    const { prompt, mode, role, modelOverrideId, reasoningEffort, resumeFromCheckpoint } = req.body ?? {};
+    const { prompt, mode, permissionMode, role, modelOverrideId, reasoningEffort, resumeFromCheckpoint } = req.body ?? {};
     const session = db.getSession(sessionId);
     if (!session) {
       res.status(404).json({ error: 'Session not found.' });
@@ -1203,9 +1255,15 @@ async function startServer() {
         ? reasoningEffort
         : 'auto';
 
+    const validPermissionMode =
+      permissionMode === 'default' || permissionMode === 'turbo' || permissionMode === 'auto'
+        ? permissionMode
+        : session.permissionMode ?? 'auto';
+
     // Start asynchronously so SSE/polling captures every live phase immediately
     void agentCore.runTurn(sessionId, effectivePrompt, {
       mode: mode === 'plan_only' ? 'plan_only' : 'autonomous',
+      permissionMode: validPermissionMode,
       role: (role as AgentRole) ?? 'orchestrator',
       modelOverrideId: modelOverrideId ?? null,
       reasoningEffort: validEffort,
@@ -1236,7 +1294,91 @@ async function startServer() {
     res.json({ ok: agentCore.redirectRun(req.params.id, instruction.trim()) });
   });
 
-  // ---- Managed In-App Browser Preview Server & Loopback Reverse Proxy ----
+  // ---- Managed In-App Browser Preview Server & Real Browser Automation Engine ----
+  app.post('/api/browser/open', async (req, res) => {
+    const sessionId = String(req.body?.sessionId || 'default');
+    const url = String(req.body?.url || '').trim();
+    const vp =
+      req.body?.viewport &&
+      typeof req.body.viewport.width === 'number' &&
+      typeof req.body.viewport.height === 'number'
+        ? { width: req.body.viewport.width, height: req.body.viewport.height }
+        : undefined;
+    const frame = await openBrowserUrl(sessionId, url, 'manual', vp);
+    res.status(frame.error && !frame.alive ? 400 : 200).json({ frame });
+  });
+
+  app.post('/api/browser/resize', async (req, res) => {
+    const sessionId = String(req.body?.sessionId || 'default');
+    const width = Number(req.body?.width ?? 1280);
+    const height = Number(req.body?.height ?? 800);
+    const frame = await resizeBrowserViewport(sessionId, width, height);
+    res.json({ frame });
+  });
+
+  app.get('/api/browser/frame', async (req, res) => {
+    const sessionId = String(req.query.sessionId || 'default');
+    const refresh = req.query.refresh === '1';
+    const frame = refresh ? await refreshBrowserFrame(sessionId) : getCachedBrowserFrame(sessionId);
+    res.json({
+      frame: frame ?? {
+        sessionId,
+        alive: false,
+        controlMode: getBrowserControlMode(sessionId),
+        url: '',
+        title: '',
+        screenshotBase64: null,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+  });
+
+  app.post('/api/browser/interact', async (req, res) => {
+    const sessionId = String(req.body?.sessionId || 'default');
+    const action = req.body?.action as 'click_xy' | 'scroll' | 'type' | 'press' | 'back' | 'reload';
+    if (!action) {
+      res.status(400).json({ error: 'action is required.' });
+      return;
+    }
+    const frame = await performManualBrowserInput(sessionId, {
+      action,
+      x: typeof req.body?.x === 'number' ? req.body.x : undefined,
+      y: typeof req.body?.y === 'number' ? req.body.y : undefined,
+      deltaY: typeof req.body?.deltaY === 'number' ? req.body.deltaY : undefined,
+      text: typeof req.body?.text === 'string' ? req.body.text : undefined,
+      key: typeof req.body?.key === 'string' ? req.body.key : undefined,
+    });
+    res.json({ frame });
+  });
+
+  app.post('/api/browser/mode', (req, res) => {
+    const sessionId = String(req.body?.sessionId || 'default');
+    const mode = req.body?.mode === 'auto' ? 'auto' : 'manual';
+    const updated = setBrowserControlMode(sessionId, mode);
+    res.json({ ok: true, controlMode: updated });
+  });
+
+  app.post('/api/browser/close', async (req, res) => {
+    const sessionId = String(req.body?.sessionId || 'default');
+    await closeBrowserSession(sessionId);
+    res.json({ ok: true });
+  });
+
+  // ---- Built-In Local Speech-to-Text (Whisper Base.en, lazy-loaded) ----
+  app.post('/api/stt/transcribe', async (req, res) => {
+    try {
+      const audioBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64 : '';
+      if (!audioBase64) {
+        res.status(400).json({ error: 'audioBase64 is required.' });
+        return;
+      }
+      const result = await transcribeAudioBase64(audioBase64);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Transcription failed.' });
+    }
+  });
+
   app.get('/api/sessions/:id/preview', (req, res) => {
     const session = db.getSession(req.params.id);
     if (!session) {
@@ -1462,6 +1604,15 @@ async function startServer() {
 
   app.post('/api/subagents/:id/cancel', (req, res) => {
     res.json({ ok: orchestrator.cancelSubagent(req.params.id) });
+  });
+
+  app.post('/api/subagents/:id/retry', async (req, res) => {
+    try {
+      const subagent = await orchestrator.retrySubagent(req.params.id);
+      res.status(201).json({ subagent });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to retry subagent.' });
+    }
   });
 
   // ---- Approvals & Audit ----

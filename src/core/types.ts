@@ -235,6 +235,7 @@ export interface SessionRecord {
   title: string;
   status: ExecutionPhase;
   mode: 'autonomous' | 'plan_only';
+  permissionMode: PermissionMode;
   activeModelId: string | null;
   routingMode: RoutingMode;
   iterationCount: number;
@@ -490,11 +491,28 @@ export interface ResearchSettings {
   enabledProviders: Partial<Record<ResearchProviderId, boolean>>;
 }
 
+export interface SubagentActivityEntry {
+  id: string;
+  toolName: string;
+  label: string;
+  status: 'running' | 'completed' | 'failed';
+  durationMs?: number;
+  timestamp: string;
+}
+
+export interface SubagentCheckEntry {
+  command: string;
+  passed: boolean;
+  summary: string;
+}
+
 export interface SubagentRun {
   id: string;
   sessionId: string;
   parentAgentId: string | null;
   role: AgentRole;
+  title?: string;
+  batchId?: string;
   task: string;
   modelId: string;
   allowedTools: string[];
@@ -505,6 +523,14 @@ export interface SubagentRun {
   lockedFiles: string[];
   inputTokens: number;
   outputTokens: number;
+  liveStep?: string;
+  stepCount?: number;
+  maxSteps?: number;
+  durationMs?: number;
+  changedFiles?: string[];
+  checksRun?: SubagentCheckEntry[];
+  recentActivities?: SubagentActivityEntry[];
+  mergeSummary?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -558,6 +584,7 @@ export interface SandboxDisclosure {
 }
 
 export type ExecutionEnvironment = 'local' | 'worktree' | 'cloud' | 'ssh';
+export type PermissionMode = 'default' | 'auto' | 'turbo';
 export type ReasoningEffort = 'auto' | 'low' | 'medium' | 'high';
 export type ShreyXTheme = 'graphite' | 'midnight' | 'charcoal' | 'porcelain';
 

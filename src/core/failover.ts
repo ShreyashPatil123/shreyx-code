@@ -1,5 +1,5 @@
 import { STRICT_FREE_ONLY_CLASSIFICATIONS } from './freeFinder/types';
-import { isChatEligibleModelId } from './providers/modelClassification';
+import { isChatEligibleModelId, isSlowOrReasoningModel } from './providers/modelClassification';
 import type { ModelDefinition, ProviderWithStatus, RoutingMode } from './types';
 
 export type CompletionErrorKind =
@@ -317,6 +317,7 @@ export function selectNextFailoverCandidate(params: {
   effectiveMode: RoutingMode;
   freeOnlyActive: boolean;
   preferDifferentProvider?: boolean;
+  taskTier?: 'planning' | 'fast_execution' | 'deep_debug';
 }): FailoverCandidate | null {
   const {
     providers,
@@ -328,6 +329,7 @@ export function selectNextFailoverCandidate(params: {
     effectiveMode,
     freeOnlyActive,
     preferDifferentProvider = false,
+    taskTier,
   } = params;
 
   const isEligibleProvider = (p: ProviderWithStatus): boolean => {
@@ -372,23 +374,30 @@ export function selectNextFailoverCandidate(params: {
     }
   }
 
-  const rank = (list: FailoverCandidate[]) =>
-    list.sort((a, b) => {
-      // Prefer healthy providers, stronger coding & tool reliability scores, reasoning capability, and larger context
-      const healthA = a.provider.lastStatus === 'healthy' ? 10 : a.provider.lastStatus === 'error' ? -10 : 0;
-      const healthB = b.provider.lastStatus === 'healthy' ? 10 : b.provider.lastStatus === 'error' ? -10 : 0;
-      const ctxBonusA = preferDifferentProvider ? Math.min(20, (a.model.capabilities.contextLength ?? 0) / 50000) : 0;
-      const ctxBonusB = preferDifferentProvider ? Math.min(20, (b.model.capabilities.contextLength ?? 0) / 50000) : 0;
-      const toolBonusA = (a.model.toolReliability ?? 0) * 0.25 + (a.model.capabilities.reasoning ? 2 : 0);
-      const toolBonusB = (b.model.toolReliability ?? 0) * 0.25 + (b.model.capabilities.reasoning ? 2 : 0);
-      return (
-        (b.model.codingScore ?? 0) +
-        toolBonusB +
-        healthB +
-        ctxBonusB -
-        ((a.model.codingScore ?? 0) + toolBonusA + healthA + ctxBonusA)
+  const scoreFailover = (c: FailoverCandidate): number => {
+    const health = c.provider.lastStatus === 'healthy' ? 10 : c.provider.lastStatus === 'error' ? -10 : 0;
+    const isSlow = isSlowOrReasoningModel(c.model.modelId, c.model.capabilities);
+    if (taskTier === 'fast_execution') {
+      const effectiveLatencyMs = Math.max(
+        c.model.avgLatencyMs ?? 900,
+        isSlow && (!c.model.avgLatencyMs || c.model.avgLatencyMs < 1500) ? 9_500 : 0
       );
-    });
+      const latencyPenalty = Math.min(48, effectiveLatencyMs / 280);
+      const fastBonus = !isSlow && effectiveLatencyMs <= 3500 ? 12 : 0;
+      return (
+        fastBonus +
+        (c.model.codingScore ?? 0) * 0.55 +
+        (c.model.toolReliability ?? 0) * 0.35 +
+        health -
+        latencyPenalty
+      );
+    }
+    const ctxBonus = preferDifferentProvider ? Math.min(20, (c.model.capabilities.contextLength ?? 0) / 50000) : 0;
+    const toolBonus = (c.model.toolReliability ?? 0) * 0.25 + (c.model.capabilities.reasoning ? 2 : 0);
+    return (c.model.codingScore ?? 0) + toolBonus + health + ctxBonus;
+  };
+
+  const rank = (list: FailoverCandidate[]) => list.sort((a, b) => scoreFailover(b) - scoreFailover(a));
 
   rank(sameProviderList);
   rank(otherProviderList);

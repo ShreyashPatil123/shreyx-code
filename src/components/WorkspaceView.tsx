@@ -37,6 +37,7 @@ import {
   type ArtifactRecord,
   type ArtifactReviewAction,
   type ExecutionEnvironment,
+  type PermissionMode,
   type QuestionAnswerItem,
   type ReasoningEffort,
   type SessionMessage,
@@ -66,11 +67,10 @@ import { ProjectProgressBar } from './ProjectProgressBar';
 import { WorkspaceApprovalBar } from './WorkspaceApprovalBar';
 import { WorkspaceQuestionDock } from './WorkspaceQuestionDock';
 import { ActionMenu, Button, SegmentedTabs } from './ui/Controls';
-import { parseUnifiedDiff } from '../utils/diffParser';
 import { clampPaneWidth, clampTerminalHeight, type SlashCommandDef } from '../utils/workspaceUtils';
 
 export type DockPaneId = 'plan' | 'agents' | 'review' | 'editor' | 'terminal' | 'browser' | 'artifact';
-type WorkspaceTabId = 'chat' | 'artifact' | 'editor' | 'terminal' | 'browser' | 'review';
+type WorkspaceTabId = 'chat' | 'agents' | 'artifact' | 'editor' | 'terminal' | 'browser' | 'review';
 
 interface WorkspaceViewProps {
   project: EnrichedProjectClient;
@@ -88,6 +88,9 @@ interface WorkspaceViewProps {
   questions?: UserQuestionRequest[];
   artifacts?: ArtifactRecord[];
   subagents: SubagentRun[];
+  totalMessageCount?: number;
+  hasEarlierMessages?: boolean;
+  onLoadEarlierMessages?: () => void;
   backups: Array<{ relativePath: string; timestamp: string }>;
   isRunning: boolean;
   gitState: WorkspaceGitResponse | null;
@@ -98,6 +101,8 @@ interface WorkspaceViewProps {
   onPromptChange: (val: string) => void;
   runMode: 'autonomous' | 'plan_only';
   onRunModeChange: (mode: 'autonomous' | 'plan_only') => void;
+  permissionMode: PermissionMode;
+  onPermissionModeChange: (mode: PermissionMode) => void;
   selectedRole: AgentRole;
   onRoleChange: (role: AgentRole) => void;
   selectedModelOverride: string;
@@ -140,6 +145,7 @@ interface WorkspaceViewProps {
   ) => Promise<void> | void;
   onSpawnSubagent: (role: AgentRole, task: string) => Promise<void>;
   onCancelSubagent: (id: string) => Promise<void>;
+  onRetrySubagent?: (id: string) => Promise<void>;
   onNavigateDir: (dir: string) => void;
   onRefreshWorkspaceFiles?: () => void;
   onRefreshGit: () => void;
@@ -189,6 +195,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   questions = [],
   artifacts = [],
   subagents,
+  totalMessageCount,
+  hasEarlierMessages = false,
+  onLoadEarlierMessages,
   backups,
   isRunning,
   gitState,
@@ -199,6 +208,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onPromptChange,
   runMode,
   onRunModeChange,
+  permissionMode,
+  onPermissionModeChange,
   selectedRole,
   onRoleChange,
   selectedModelOverride,
@@ -225,6 +236,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onAnswerQuestion,
   onSpawnSubagent,
   onCancelSubagent,
+  onRetrySubagent,
   onNavigateDir,
   onRefreshWorkspaceFiles,
   onRefreshGit,
@@ -370,7 +382,25 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
       modelUsed: null,
     }
   );
+  const [liveSubagentMap, setLiveSubagentMap] = useState<Record<string, SubagentRun>>({});
+  const [recentMergeSummaries, setRecentMergeSummaries] = useState<
+    Array<{ batchId: string; summary: string; changedFiles: string[]; passedChecks: number; totalChecks: number }>
+  >([]);
   const [sseConnected, setSseConnected] = useState(false);
+
+  const mergedSubagents = useMemo(() => {
+    const map = new Map<string, SubagentRun>();
+    for (const s of subagents) map.set(s.id, s);
+    for (const [id, live] of Object.entries(liveSubagentMap)) {
+      const prev = map.get(id);
+      if (!prev || new Date(live.updatedAt).getTime() >= new Date(prev.updatedAt).getTime()) {
+        map.set(id, live);
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+    );
+  }, [subagents, liveSubagentMap]);
 
   const streamEndRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef<'right' | 'bottom' | null>(null);
@@ -383,6 +413,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   // Hydrate initial live snapshot when switching sessions
   useEffect(() => {
     setLiveFileUpdate(null);
+    setLiveSubagentMap({});
+    setRecentMergeSummaries([]);
     setLiveProgress(liveSnapshot?.progress ?? []);
     setLiveFileActivities(liveSnapshot?.fileActivities ?? []);
     setActiveCommand(liveSnapshot?.activeCommand ?? null);
@@ -443,6 +475,77 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
       withCredentials: true,
     });
 
+    let pendingThoughtDelta = '';
+    let pendingThoughtModel: string | null | undefined;
+    let thoughtFlushTimer: number | null = null;
+
+    let pendingAnswerDelta = '';
+    let pendingAnswerModel: string | null | undefined;
+    let answerFlushTimer: number | null = null;
+
+    let sessionRefreshTimer: number | null = null;
+    let workspaceRefreshTimer: number | null = null;
+
+    const flushThoughtDelta = () => {
+      if (thoughtFlushTimer !== null) {
+        window.clearTimeout(thoughtFlushTimer);
+        thoughtFlushTimer = null;
+      }
+      if (!pendingThoughtDelta) return;
+      const chunk = pendingThoughtDelta;
+      const mdl = pendingThoughtModel;
+      pendingThoughtDelta = '';
+      setStreamingThought((prev) => ({
+        ...prev,
+        active: true,
+        text: prev.text + chunk,
+        modelUsed: mdl ?? prev.modelUsed,
+      }));
+    };
+
+    const flushAnswerDelta = () => {
+      if (answerFlushTimer !== null) {
+        window.clearTimeout(answerFlushTimer);
+        answerFlushTimer = null;
+      }
+      if (!pendingAnswerDelta) return;
+      const chunk = pendingAnswerDelta;
+      const mdl = pendingAnswerModel;
+      pendingAnswerDelta = '';
+      setStreamingAnswer((prev) => ({
+        ...prev,
+        active: true,
+        streamed: true,
+        modelUsed: mdl ?? prev.modelUsed,
+        text: prev.text + chunk,
+      }));
+    };
+
+    const scheduleSessionRefresh = (immediate = false) => {
+      if (immediate) {
+        if (sessionRefreshTimer !== null) {
+          window.clearTimeout(sessionRefreshTimer);
+          sessionRefreshTimer = null;
+        }
+        onSessionRefreshRef.current?.();
+        return;
+      }
+      if (sessionRefreshTimer !== null) return;
+      sessionRefreshTimer = window.setTimeout(() => {
+        sessionRefreshTimer = null;
+        onSessionRefreshRef.current?.();
+      }, 350);
+    };
+
+    const scheduleWorkspaceRefresh = () => {
+      if (workspaceRefreshTimer !== null) return;
+      workspaceRefreshTimer = window.setTimeout(() => {
+        workspaceRefreshTimer = null;
+        onRefreshWorkspaceFilesRef.current?.();
+        onRefreshGitRef.current?.();
+      }, 750);
+    };
+
     es.onopen = () => setSseConnected(true);
     es.onerror = () => setSseConnected(false);
 
@@ -481,6 +584,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         }
         case 'phase': {
           if (envelope.phase === 'understand') {
+            pendingThoughtDelta = '';
+            pendingAnswerDelta = '';
             setLiveProgress([]);
             setLiveFileActivities([]);
             setStreamingAnswer({
@@ -498,7 +603,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               modelUsed: null,
             });
           }
-          onSessionRefreshRef.current?.();
+          scheduleSessionRefresh(false);
           break;
         }
         case 'progress_update': {
@@ -535,8 +640,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               revision,
               operation: act.operation,
             });
-            onRefreshWorkspaceFilesRef.current?.();
-            onRefreshGitRef.current?.();
+            scheduleWorkspaceRefresh();
             if (act.operation !== 'deleting' && liveFollowEditorRef.current && !editorDirtyRef.current) {
               onChangeEditorFileRef.current(act.relativePath);
               if (activeRightPaneRef.current === null) {
@@ -547,6 +651,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           break;
         }
         case 'thought_start': {
+          pendingThoughtDelta = '';
           const payload = (envelope.payload ?? {}) as { modelUsed?: string | null; startedAt?: string | null };
           setStreamingThought({
             active: true,
@@ -560,15 +665,15 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         case 'thought_delta': {
           const payload = (envelope.payload ?? {}) as { delta?: string; modelUsed?: string | null };
           if (!payload.delta) return;
-          setStreamingThought((prev) => ({
-            ...prev,
-            active: true,
-            text: prev.text + payload.delta,
-            modelUsed: payload.modelUsed ?? prev.modelUsed,
-          }));
+          pendingThoughtDelta += payload.delta;
+          pendingThoughtModel = payload.modelUsed ?? pendingThoughtModel;
+          if (thoughtFlushTimer === null) {
+            thoughtFlushTimer = window.setTimeout(flushThoughtDelta, 50);
+          }
           break;
         }
         case 'thought_done': {
+          flushThoughtDelta();
           const payload = (envelope.payload ?? {}) as {
             text?: string;
             durationMs?: number | null;
@@ -584,6 +689,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           break;
         }
         case 'answer_start': {
+          flushThoughtDelta();
+          pendingAnswerDelta = '';
           const payload = (envelope.payload ?? {}) as { modelUsed?: string | null };
           setStreamingThought((prev) => (prev.active ? { ...prev, active: false } : prev));
           setStreamingAnswer({
@@ -598,16 +705,15 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         case 'answer_delta': {
           const payload = (envelope.payload ?? {}) as { delta?: string; modelUsed?: string | null };
           if (!payload.delta) return;
-          setStreamingAnswer((prev) => ({
-            ...prev,
-            active: true,
-            streamed: true,
-            modelUsed: payload.modelUsed ?? prev.modelUsed,
-            text: prev.text + payload.delta,
-          }));
+          pendingAnswerDelta += payload.delta;
+          pendingAnswerModel = payload.modelUsed ?? pendingAnswerModel;
+          if (answerFlushTimer === null) {
+            answerFlushTimer = window.setTimeout(flushAnswerDelta, 50);
+          }
           break;
         }
         case 'answer_done': {
+          flushAnswerDelta();
           const payload = (envelope.payload ?? {}) as { modelUsed?: string | null; streamed?: boolean };
           setStreamingAnswer({
             active: false,
@@ -617,10 +723,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             aborted: false,
           });
           setStreamingThought((prev) => ({ ...prev, active: false }));
-          onSessionRefreshRef.current?.();
+          scheduleSessionRefresh(true);
           break;
         }
         case 'answer_aborted': {
+          flushAnswerDelta();
           const payload = (envelope.payload ?? {}) as { partialText?: string; modelUsed?: string | null };
           setStreamingAnswer((prev) => ({
             active: false,
@@ -630,7 +737,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             aborted: true,
           }));
           setStreamingThought((prev) => ({ ...prev, active: false }));
-          onSessionRefreshRef.current?.();
+          scheduleSessionRefresh(true);
           break;
         }
         case 'project_switched': {
@@ -646,7 +753,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               rootPath: payload.rootPath || '',
             });
           }
-          onSessionRefreshRef.current?.();
+          scheduleSessionRefresh(true);
           break;
         }
         case 'error':
@@ -654,13 +761,15 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         case 'cancelled':
         case 'approval_required':
         case 'question_required': {
+          flushThoughtDelta();
+          flushAnswerDelta();
           setStreamingAnswer((prev) => ({
             ...prev,
             active: false,
             text: prev.aborted ? prev.text : '',
           }));
           setStreamingThought((prev) => ({ ...prev, active: false }));
-          onSessionRefreshRef.current?.();
+          scheduleSessionRefresh(true);
           break;
         }
         case 'artifact_created':
@@ -674,7 +783,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               onChangeRightPaneRef.current('artifact');
             }
           }
-          onSessionRefreshRef.current?.();
+          scheduleSessionRefresh(false);
           break;
         }
         case 'command_progress': {
@@ -686,7 +795,6 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           }
           setActiveCommand(cmd);
           if (cmd.status === 'completed' || cmd.status === 'failed') {
-            // Keep finished command output visible briefly so user sees final result, then auto-clear
             commandClearTimerRef.current = window.setTimeout(() => {
               setActiveCommand((cur) =>
                 cur && cur.id === cmd.id && (cur.status === 'completed' || cur.status === 'failed')
@@ -709,10 +817,40 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           }
           break;
         }
+        case 'subagent_updated': {
+          const sub = envelope.payload as SubagentRun | undefined;
+          if (!sub || !sub.id) return;
+          setLiveSubagentMap((prev) => ({ ...prev, [sub.id]: sub }));
+          if (sub.status === 'completed' || sub.status === 'failed' || sub.status === 'cancelled') {
+            scheduleWorkspaceRefresh();
+            scheduleSessionRefresh(false);
+          }
+          break;
+        }
+        case 'subagent_merged': {
+          const m = envelope.payload as
+            | { batchId?: string; summary?: string; changedFiles?: string[]; passedChecks?: number; totalChecks?: number }
+            | undefined;
+          if (m?.batchId && m.summary) {
+            setRecentMergeSummaries((prev) => [
+              ...prev.filter((item) => item.batchId !== m.batchId),
+              {
+                batchId: m.batchId!,
+                summary: m.summary!,
+                changedFiles: m.changedFiles ?? [],
+                passedChecks: m.passedChecks ?? 0,
+                totalChecks: m.totalChecks ?? 0,
+              },
+            ]);
+          }
+          scheduleWorkspaceRefresh();
+          scheduleSessionRefresh(false);
+          break;
+        }
         case 'message':
         case 'plan':
         case 'paused': {
-          onSessionRefreshRef.current?.();
+          scheduleSessionRefresh(false);
           break;
         }
         default:
@@ -721,6 +859,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     };
 
     return () => {
+      if (thoughtFlushTimer !== null) window.clearTimeout(thoughtFlushTimer);
+      if (answerFlushTimer !== null) window.clearTimeout(answerFlushTimer);
+      if (sessionRefreshTimer !== null) window.clearTimeout(sessionRefreshTimer);
+      if (workspaceRefreshTimer !== null) window.clearTimeout(workspaceRefreshTimer);
       setSseConnected(false);
       es.close();
     };
@@ -752,20 +894,36 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     return latest;
   }, [approvals, pendingApprovals.length, dismissedSettledApprovalId]);
 
-  const parsedDiff = useMemo(() => parseUnifiedDiff(gitState?.diff ?? ''), [gitState?.diff]);
+  const diffStats = useMemo(() => {
+    const raw = gitState?.diff;
+    if (!raw) return { additions: 0, deletions: 0 };
+    let additions = 0;
+    let deletions = 0;
+    let idx = 0;
+    while (idx < raw.length) {
+      const nextNl = raw.indexOf('\n', idx);
+      const end = nextNl === -1 ? raw.length : nextNl;
+      const ch = raw[idx];
+      if (ch === '+' && !raw.startsWith('+++', idx)) additions += 1;
+      else if (ch === '-' && !raw.startsWith('---', idx)) deletions += 1;
+      if (nextNl === -1) break;
+      idx = nextNl + 1;
+    }
+    return { additions, deletions };
+  }, [gitState?.diff]);
+
   const changedFileCount = useMemo(() => {
     const set = new Set<string>([
-      ...parsedDiff.files.map((f) => f.path),
       ...(gitState?.status.staged ?? []),
       ...(gitState?.status.modified ?? []),
       ...(gitState?.status.untracked ?? []),
     ]);
     return set.size;
-  }, [parsedDiff.files, gitState]);
+  }, [gitState]);
 
   const activeSubagentCount = useMemo(
-    () => subagents.filter((s) => s.status === 'running' || s.status === 'queued').length,
-    [subagents]
+    () => mergedSubagents.filter((s) => s.status === 'running' || s.status === 'queued').length,
+    [mergedSubagents]
   );
 
   // Ordered most-recent-first list of files written or edited in this session for quick Editor access
@@ -818,18 +976,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     }
   }, [activeRightPane, activeEditorFile, recentSessionFiles]);
 
-  // Auto-scroll conversation on new messages or live streaming tokens
-  useEffect(() => {
-    streamEndRef.current?.scrollIntoView({
-      behavior: streamingAnswer.active || streamingThought.active ? 'auto' : 'smooth',
-    });
-  }, [
-    messages.length,
-    pendingApprovals.length,
-    streamingAnswer.text.length,
-    streamingThought.text.length,
-    liveFileActivities.length,
-  ]);
+  // Scrolling is managed locally inside ActivityStream via sticky bottom-pin detection
+  // so scrolling up to read history never snaps back to the bottom on streaming chunks.
 
   // Keyboard shortcuts: Ctrl+O cycles density, ⌘; toggles Side Chat
   useEffect(() => {
@@ -877,6 +1025,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
   // Unified Workspace Tab Switcher mapping
   const activeWorkspaceTab: WorkspaceTabId = useMemo(() => {
+    if (activeRightPane === 'agents') return 'agents';
     if (activeRightPane === 'artifact') return 'artifact';
     if (activeRightPane === 'editor') return 'editor';
     if (activeRightPane === 'terminal' || (terminalDock === 'bottom' && bottomTerminalOpen)) return 'terminal';
@@ -1081,11 +1230,13 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
       case 'agents':
         return (
           <MultiAgentPane
-            subagents={subagents}
+            subagents={mergedSubagents}
             selectedSubagentId={selectedSubagentId}
             onSelectSubagent={setSelectedSubagentId}
             onSpawnSubagent={onSpawnSubagent}
             onCancelSubagent={onCancelSubagent}
+            onRetrySubagent={onRetrySubagent}
+            onOpenFile={handleOpenFileInEditor}
           />
         );
 
@@ -1093,6 +1244,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         return (
           <CodeReviewPane
             projectId={project.id}
+            sessionId={!isNoProject ? session.id : undefined}
             gitState={gitState}
             backups={backups}
             onRefreshGit={onRefreshGit}
@@ -1148,6 +1300,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
       case 'browser':
         return (
           <BrowserPreviewPane
+            sessionId={session.id}
             previewState={browserPreview}
             onStopPreview={async () => {
               try {
@@ -1216,6 +1369,22 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const workspaceTabs = useMemo(
     () => [
       { id: 'chat' as const, label: 'Chat', icon: MessageSquare, hideLabelOnCompact: true },
+      ...(mergedSubagents.length > 0 || activeRightPane === 'agents' || isRunning
+        ? [
+            {
+              id: 'agents' as const,
+              label: 'Agents',
+              icon: Bot,
+              badge:
+                activeSubagentCount > 0
+                  ? activeSubagentCount
+                  : mergedSubagents.length > 0
+                    ? mergedSubagents.length
+                    : null,
+              hideLabelOnCompact: true,
+            },
+          ]
+        : []),
       ...(artifacts.length > 0 || activeRightPane === 'artifact'
         ? [
             {
@@ -1244,7 +1413,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         hideLabelOnCompact: true,
       },
     ],
-    [changedFileCount, artifacts.length, activeRightPane, browserPreview?.status]
+    [changedFileCount, artifacts.length, activeRightPane, browserPreview?.status, mergedSubagents.length, activeSubagentCount, isRunning]
   );
 
   return (
@@ -1611,11 +1780,22 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <ActivityStream
               messages={messages}
+              totalMessageCount={totalMessageCount}
+              hasEarlierMessages={hasEarlierMessages}
+              onLoadEarlierMessages={onLoadEarlierMessages}
               pendingApprovals={pendingApprovals}
               artifacts={artifacts}
               activeArtifactId={activeRightPane === 'artifact' ? activeArtifactId : null}
               planSteps={session.handoff.currentPlan}
-              subagents={subagents}
+              subagents={mergedSubagents}
+              mergeEvents={recentMergeSummaries}
+              onCancelSubagent={onCancelSubagent}
+              onRetrySubagent={onRetrySubagent}
+              onOpenAgentsSidePane={() => {
+                setRightPaneMaximized(false);
+                onChangeRightPane('agents');
+                setMobileView('pane');
+              }}
               isRunning={isRunning}
               currentPhase={session.status}
               iterationCount={session.iterationCount}
@@ -1699,7 +1879,16 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               <ProjectProgressBar
                 planSteps={session.handoff.currentPlan}
                 artifacts={artifacts}
+                subagents={mergedSubagents}
                 isRunning={isRunning}
+                onInspectSubagent={handleInspectSubagent}
+                onCancelSubagent={onCancelSubagent}
+                onRetrySubagent={onRetrySubagent}
+                onOpenAgentsSidePane={() => {
+                  setRightPaneMaximized(false);
+                  onChangeRightPane('agents');
+                  setMobileView('pane');
+                }}
               />
 
               {/* Command Permission & Live Execution Progress Bar — anchored directly above the prompt box */}
@@ -1743,10 +1932,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     <span>
                       {changedFileCount} {changedFileCount === 1 ? 'file' : 'files'} changed
                     </span>
-                    {(parsedDiff.totalAdditions > 0 || parsedDiff.totalDeletions > 0) && (
+                    {(diffStats.additions > 0 || diffStats.deletions > 0) && (
                       <span className="flex items-center gap-1.5 font-mono text-[11.5px] tabular-nums">
-                        <span className="text-[var(--sx-diff-add-text)]">+{parsedDiff.totalAdditions}</span>
-                        <span className="text-[var(--sx-diff-del-text)]">-{parsedDiff.totalDeletions}</span>
+                        <span className="text-[var(--sx-diff-add-text)]">+{diffStats.additions}</span>
+                        <span className="text-[var(--sx-diff-del-text)]">-{diffStats.deletions}</span>
                       </span>
                     )}
                   </div>
@@ -1768,6 +1957,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 onPromptChange={onPromptChange}
                 runMode={runMode}
                 onRunModeChange={onRunModeChange}
+                permissionMode={permissionMode}
+                onPermissionModeChange={onPermissionModeChange}
                 selectedRole={selectedRole}
                 onRoleChange={onRoleChange}
                 selectedModelOverride={selectedModelOverride}

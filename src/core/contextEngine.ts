@@ -4,6 +4,12 @@ import type { CanonicalMessage } from './providers/types';
 import type { ProjectRecord, SessionMessage, TaskHandoff } from './types';
 import { redactSecrets } from './sandbox';
 import { isGitDirectory } from './gitManager';
+import {
+  analyzeProjectStacks,
+  detectInstalledToolchains,
+  type ProjectStackAnalysis,
+  type ToolchainProbeResult,
+} from './languageSelector';
 
 const INSTRUCTION_FILES = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'SHREYX.md'];
 
@@ -21,6 +27,8 @@ export interface ProjectContextSnapshot {
   packageSummary: string | null;
   topLevelFiles: string[];
   secondaryFolders?: SecondaryFolderContextSnapshot[];
+  stackAnalysis?: ProjectStackAnalysis;
+  toolchains?: ToolchainProbeResult;
 }
 
 export function estimateTokens(text: string): number {
@@ -102,10 +110,19 @@ export function discoverMultiFolderContext(
     });
   }
 
+  const primaryRoot = activePrimaryRoot || project.rootPath;
+  const stackAnalysis = analyzeProjectStacks(
+    primaryRoot,
+    (project.secondaryFolders ?? []).map((sf) => ({ name: sf.name, path: sf.path }))
+  );
+  const toolchains = detectInstalledToolchains();
+
   return {
     ...primary,
     instructionFiles: combinedInstructions,
     secondaryFolders,
+    stackAnalysis,
+    toolchains,
   };
 }
 

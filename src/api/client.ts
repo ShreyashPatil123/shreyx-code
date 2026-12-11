@@ -10,6 +10,7 @@ import type {
   EvaluationRun,
   GitWorktreeInfo,
   ModelDefinition,
+  PermissionMode,
   ProjectFolder,
   ProjectIconId,
   ProjectRecord,
@@ -248,6 +249,8 @@ export interface CreateProjectPayload {
 export interface SessionDetailResponse {
   session: SessionRecord;
   messages: SessionMessage[];
+  totalMessages?: number;
+  hasEarlierMessages?: boolean;
   approvals: ApprovalRequest[];
   questions?: UserQuestionRequest[];
   artifacts?: ArtifactRecord[];
@@ -494,9 +497,15 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ projectId, sessionId, path: relPath, content }),
     }),
-  getWorkspaceGit: (projectId: string, sessionId?: string) =>
+  getWorkspaceGit: (projectId: string, sessionId?: string, opts?: { includeDiff?: boolean }) =>
     requestJson<WorkspaceGitResponse>(
       `/api/workspace/git?projectId=${encodeURIComponent(projectId)}${
+        sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ''
+      }${opts?.includeDiff === false ? '&includeDiff=false' : ''}`
+    ),
+  getWorkspaceFileDiff: (projectId: string, relPath: string, sessionId?: string) =>
+    requestJson<{ path: string; diff: string }>(
+      `/api/workspace/git/diff?projectId=${encodeURIComponent(projectId)}&path=${encodeURIComponent(relPath)}${
         sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ''
       }`
     ),
@@ -587,10 +596,16 @@ export const api = {
     noProject?: boolean;
     title: string;
     mode?: 'autonomous' | 'plan_only';
+    permissionMode?: PermissionMode;
     routingMode?: RoutingMode;
     executionTarget?: 'local' | 'worktree';
   }) => requestJson<{ session: SessionRecord }>('/api/sessions', { method: 'POST', body: JSON.stringify(body) }),
-  getSession: (id: string) => requestJson<SessionDetailResponse>(`/api/sessions/${encodeURIComponent(id)}`),
+  getSession: (id: string, opts?: { messageLimit?: number | 'all' }) =>
+    requestJson<SessionDetailResponse>(
+      `/api/sessions/${encodeURIComponent(id)}${
+        opts?.messageLimit !== undefined ? `?messageLimit=${encodeURIComponent(String(opts.messageLimit))}` : ''
+      }`
+    ),
   updateSession: (id: string, patch: Record<string, unknown>) =>
     requestJson<{ session: SessionRecord }>(`/api/sessions/${encodeURIComponent(id)}`, {
       method: 'PATCH',
@@ -612,6 +627,7 @@ export const api = {
     body: {
       prompt?: string;
       mode: 'autonomous' | 'plan_only';
+      permissionMode?: PermissionMode;
       role?: AgentRole;
       modelOverrideId?: string | null;
       reasoningEffort?: ReasoningEffort;
@@ -640,6 +656,8 @@ export const api = {
     }),
   cancelSubagent: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/subagents/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  retrySubagent: (id: string) =>
+    requestJson<{ subagent: SubagentRun }>(`/api/subagents/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
 
   listApprovals: (sessionId?: string) =>
     requestJson<{ approvals: ApprovalRequest[] }>(
@@ -836,4 +854,80 @@ export const api = {
       body: JSON.stringify(body),
     }),
   clearDebugLogs: () => requestJson<{ ok: boolean }>('/api/debug/logs', { method: 'DELETE' }),
+
+  // ---- Interactive Agent-Browser (Manual + Auto) ----
+  openBrowserUrl: (sessionId: string, url: string, viewport?: { width: number; height: number }) =>
+    requestJson<{
+      frame: {
+        sessionId: string;
+        alive: boolean;
+        controlMode: 'manual' | 'auto';
+        url: string;
+        title: string;
+        screenshotBase64: string | null;
+        updatedAt: string;
+        error?: string;
+      };
+    }>('/api/browser/open', { method: 'POST', body: JSON.stringify({ sessionId, url, viewport }) }),
+  resizeBrowserViewport: (sessionId: string, width: number, height: number) =>
+    requestJson<{
+      frame: {
+        sessionId: string;
+        alive: boolean;
+        controlMode: 'manual' | 'auto';
+        url: string;
+        title: string;
+        screenshotBase64: string | null;
+        updatedAt: string;
+        error?: string;
+      };
+    }>('/api/browser/resize', { method: 'POST', body: JSON.stringify({ sessionId, width, height }) }),
+  getBrowserFrame: (sessionId: string, refresh = false) =>
+    requestJson<{
+      frame: {
+        sessionId: string;
+        alive: boolean;
+        controlMode: 'manual' | 'auto';
+        url: string;
+        title: string;
+        screenshotBase64: string | null;
+        updatedAt: string;
+        error?: string;
+      };
+    }>(`/api/browser/frame?sessionId=${encodeURIComponent(sessionId)}${refresh ? '&refresh=1' : ''}`),
+  interactBrowser: (body: {
+    sessionId: string;
+    action: 'click_xy' | 'scroll' | 'type' | 'press' | 'back' | 'reload';
+    x?: number;
+    y?: number;
+    deltaY?: number;
+    text?: string;
+    key?: string;
+  }) =>
+    requestJson<{
+      frame: {
+        sessionId: string;
+        alive: boolean;
+        controlMode: 'manual' | 'auto';
+        url: string;
+        title: string;
+        screenshotBase64: string | null;
+        updatedAt: string;
+        error?: string;
+      };
+    }>('/api/browser/interact', { method: 'POST', body: JSON.stringify(body) }),
+  setBrowserControlMode: (sessionId: string, mode: 'manual' | 'auto') =>
+    requestJson<{ ok: boolean; controlMode: 'manual' | 'auto' }>('/api/browser/mode', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, mode }),
+    }),
+  closeBrowserSession: (sessionId: string) =>
+    requestJson<{ ok: boolean }>('/api/browser/close', { method: 'POST', body: JSON.stringify({ sessionId }) }),
+
+  // ---- Built-In Offline Speech-to-Text ----
+  transcribeAudio: (audioBase64: string) =>
+    requestJson<{ text: string; modelId: string; durationMs: number }>('/api/stt/transcribe', {
+      method: 'POST',
+      body: JSON.stringify({ audioBase64 }),
+    }),
 };

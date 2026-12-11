@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import {
   isSimpleConversationalPrompt,
   selectToolsForTurn,
+  selectAndCompactToolsForTightTpm,
   resolveTurnReasoningEffort,
   selectAlternateModelOnOverload,
 } from './toolSelection';
+import { isChatEligibleModelId } from './providers/modelClassification';
 import type { CanonicalToolDefinition } from './providers/types';
 import type { ProviderWithStatus } from './types';
 
@@ -227,5 +229,20 @@ describe('toolSelection & latency fast-paths', () => {
     });
     assert.ok(reverseAlt);
     assert.equal(reverseAlt.model.modelId, 'gemini-3.1-flash-lite');
+  });
+
+  it('retains delegate_subtasks even in aggressive tight-TPM mode and excludes :batch endpoints', () => {
+    const compacted = selectAndCompactToolsForTightTpm({
+      tools: [...CORE_TOOLS, makeTool('delegate_subtasks', 'Launch parallel workers')],
+      prompt: 'Fix backend routes and verify frontend UI',
+      aggressive: true,
+    });
+    assert.ok(
+      compacted.some((t) => t.name === 'delegate_subtasks'),
+      'delegate_subtasks must remain available even under aggressive TPM compaction'
+    );
+    assert.equal(isChatEligibleModelId('google/gemini-4-hydrogen'), true);
+    assert.equal(isChatEligibleModelId('google/gemini-4-hydrogen:batch'), false);
+    assert.equal(isChatEligibleModelId('moonshotai/kimi-k3.1-pro:batch'), false);
   });
 });

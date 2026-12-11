@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bot,
   Check,
@@ -39,6 +39,7 @@ type ReviewSection = 'changes' | 'branches' | 'checkpoints';
 
 interface CodeReviewPaneProps {
   projectId: string;
+  sessionId?: string;
   gitState: WorkspaceGitResponse | null;
   backups: Array<{ relativePath: string; timestamp: string }>;
   onRefreshGit: () => void;
@@ -63,6 +64,7 @@ function formatShortTime(iso: string): string {
 
 export const CodeReviewPane: React.FC<CodeReviewPaneProps> = ({
   projectId,
+  sessionId,
   gitState,
   backups,
   onRefreshGit,
@@ -98,6 +100,17 @@ export const CodeReviewPane: React.FC<CodeReviewPaneProps> = ({
   // Checkpoint label state
   const [checkpointLabel, setCheckpointLabel] = useState('');
 
+  // Performance: windowed lists + search filter + on-demand per-file diff cache
+  const [fileFilter, setFileFilter] = useState('');
+  const [visibleFileLimit, setVisibleFileLimit] = useState(100);
+  const [visibleLineLimit, setVisibleLineLimit] = useState(400);
+  const [lazyDiffCache, setLazyDiffCache] = useState<Record<string, ParsedFileDiff>>({});
+  const [loadingFileDiff, setLoadingFileDiff] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLazyDiffCache({});
+  }, [gitState]);
+
   const parsed = useMemo(() => parseUnifiedDiff(gitState?.diff ?? ''), [gitState?.diff]);
 
   const allChangedFiles = useMemo(() => {
@@ -131,46 +144,69 @@ export const CodeReviewPane: React.FC<CodeReviewPaneProps> = ({
     }
 
     for (const p of gitState?.status.staged ?? []) {
-      const existing = map.get(p);
+      const existing = map.get(p) ?? lazyDiffCache[p] ? { ...map.get(p), parsedFile: map.get(p)?.parsedFile ?? lazyDiffCache[p] } : undefined;
       map.set(p, {
         path: p,
         status: 'staged',
         isStaged: true,
         isUntracked: false,
-        additions: existing?.additions ?? 0,
-        deletions: existing?.deletions ?? 0,
+        additions: existing?.parsedFile?.additions ?? existing?.additions ?? 0,
+        deletions: existing?.parsedFile?.deletions ?? existing?.deletions ?? 0,
         parsedFile: existing?.parsedFile,
       });
     }
 
     for (const p of gitState?.status.modified ?? []) {
       if (!map.has(p)) {
+        const cached = lazyDiffCache[p];
         map.set(p, {
           path: p,
           status: stagedSet.has(p) ? 'staged' : 'modified',
           isStaged: stagedSet.has(p),
           isUntracked: false,
-          additions: 0,
-          deletions: 0,
+          additions: cached?.additions ?? 0,
+          deletions: cached?.deletions ?? 0,
+          parsedFile: cached,
         });
       }
     }
 
     for (const p of gitState?.status.untracked ?? []) {
       if (!map.has(p)) {
+        const cached = lazyDiffCache[p];
         map.set(p, {
           path: p,
           status: 'untracked',
           isStaged: false,
           isUntracked: true,
-          additions: 0,
-          deletions: 0,
+          additions: cached?.additions ?? 0,
+          deletions: cached?.deletions ?? 0,
+          parsedFile: cached,
         });
       }
     }
 
     return Array.from(map.values());
-  }, [gitState, parsed.files]);
+  }, [gitState, parsed.files, lazyDiffCache]);
+
+  const filteredChangedFiles = useMemo(() => {
+    const q = fileFilter.trim().toLowerCase();
+    if (!q) return allChangedFiles;
+    return allChangedFiles.filter((f) => f.path.toLowerCase().includes(q));
+  }, [allChangedFiles, fileFilter]);
+
+  const visibleChangedFiles = useMemo(
+    () => filteredChangedFiles.slice(0, visibleFileLimit),
+    [filteredChangedFiles, visibleFileLimit]
+  );
+
+  const commentCountsByPath = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of comments) {
+      counts.set(c.filePath, (counts.get(c.filePath) ?? 0) + 1);
+    }
+    return counts;
+  }, [comments]);
 
   const activeFile = useMemo(() => {
     if (selectedPath) {
@@ -179,6 +215,36 @@ export const CodeReviewPane: React.FC<CodeReviewPaneProps> = ({
     }
     return allChangedFiles[0] ?? null;
   }, [allChangedFiles, selectedPath]);
+
+  useEffect(() => {
+    setVisibleLineLimit(400);
+    if (!activeFile || activeFile.parsedFile || lazyDiffCache[activeFile.path]) return;
+    if (activeFile.path.endsWith('/')) return;
+    let cancelled = false;
+    setLoadingFileDiff(activeFile.path);
+    void api
+      .getWorkspaceFileDiff(projectId, activeFile.path, sessionId)
+      .then((res) => {
+        if (cancelled) return;
+        const single = parseUnifiedDiff(res.diff);
+        const match = single.files[0];
+        if (match) {
+          setLazyDiffCache((prev) => ({ ...prev, [activeFile.path]: match }));
+        } else {
+          setLazyDiffCache((prev) => ({
+            ...prev,
+            [activeFile.path]: { path: activeFile.path, additions: 0, deletions: 0, lines: [], splitRows: [] },
+          }));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingFileDiff((cur) => (cur === activeFile.path ? null : cur));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFile?.path, activeFile?.parsedFile, projectId, sessionId, lazyDiffCache]);
 
   const branches = gitState?.branches ?? [];
   const checkpoints = gitState?.checkpoints ?? [];
@@ -530,11 +596,26 @@ export const CodeReviewPane: React.FC<CodeReviewPaneProps> = ({
                 />
               </div>
 
-              {/* Changed File Selector Strip */}
+              {/* Changed File Selector Strip (windowed + filterable for large repos) */}
+              {allChangedFiles.length > 20 && (
+                <div className="border-b border-[var(--sx-border-subtle)] bg-[var(--sx-sidebar)] px-2.5 py-1.5">
+                  <input
+                    type="text"
+                    value={fileFilter}
+                    onChange={(e) => {
+                      setFileFilter(e.target.value);
+                      setVisibleFileLimit(100);
+                    }}
+                    placeholder={`Filter ${allChangedFiles.length} changed files...`}
+                    aria-label="Filter changed files"
+                    className="h-7 w-full rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-subtle)] bg-[var(--sx-surface)] px-2 text-[11.5px] text-[var(--sx-text-primary)] placeholder:text-[var(--sx-text-muted)] focus:border-[var(--sx-border-strong)] focus:outline-none"
+                  />
+                </div>
+              )}
               <div className="max-h-36 shrink-0 overflow-y-auto border-b border-[var(--sx-border-subtle)] bg-[var(--sx-sidebar)] px-2 py-1.5">
-                {allChangedFiles.map((file) => {
+                {visibleChangedFiles.map((file) => {
                   const isSelected = activeFile?.path === file.path;
-                  const fileCommentCount = comments.filter((c) => c.filePath === file.path).length;
+                  const fileCommentCount = commentCountsByPath.get(file.path) ?? 0;
                   return (
                     <div
                       key={file.path}
@@ -587,6 +668,15 @@ export const CodeReviewPane: React.FC<CodeReviewPaneProps> = ({
                     </div>
                   );
                 })}
+                {filteredChangedFiles.length > visibleChangedFiles.length && (
+                  <button
+                    type="button"
+                    onClick={() => setVisibleFileLimit((n) => n + 100)}
+                    className="mt-1 w-full rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-subtle)] bg-[var(--sx-surface)] py-1 text-[11px] text-[var(--sx-text-secondary)] hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)]"
+                  >
+                    Show 100 more ({filteredChangedFiles.length - visibleChangedFiles.length} remaining)
+                  </button>
+                )}
               </div>
 
               {/* Active File Diff Header */}
@@ -701,16 +791,22 @@ export const CodeReviewPane: React.FC<CodeReviewPaneProps> = ({
                 </div>
               )}
 
-              {/* Diff Lines Viewport */}
+              {/* Diff Lines Viewport (windowed for large files) */}
               <div className="min-h-0 flex-1 overflow-auto bg-[var(--sx-canvas)] font-mono text-[11.5px] leading-[1.6]">
-                {!activeFile?.parsedFile || activeFile.parsedFile.lines.length === 0 ? (
+                {loadingFileDiff === activeFile?.path ? (
+                  <div className="flex items-center gap-2 p-4 font-sans text-[12px] text-[var(--sx-text-muted)]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    <span>Loading diff for {activeFile?.path}...</span>
+                  </div>
+                ) : !activeFile?.parsedFile || activeFile.parsedFile.lines.length === 0 ? (
                   <div className="p-4 font-sans text-[12px] text-[var(--sx-text-muted)]">
                     No unified diff hunks available for this file. Click Edit above to inspect its contents.
                   </div>
                 ) : diffLayout === 'inline' ? (
+                  <>
                   <table className="w-full border-collapse">
                     <tbody>
-                      {activeFile.parsedFile.lines.map((line, idx) => {
+                      {activeFile.parsedFile.lines.slice(0, visibleLineLimit).map((line, idx) => {
                         if (line.type === 'hunk') {
                           return (
                             <tr key={idx} className="bg-[var(--sx-surface)] text-[var(--sx-text-muted)]">
@@ -763,10 +859,23 @@ export const CodeReviewPane: React.FC<CodeReviewPaneProps> = ({
                       })}
                     </tbody>
                   </table>
+                  {activeFile.parsedFile.lines.length > visibleLineLimit && (
+                    <div className="border-t border-[var(--sx-border-subtle)] p-2 text-center font-sans">
+                      <button
+                        type="button"
+                        onClick={() => setVisibleLineLimit((n) => n + 400)}
+                        className="rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-subtle)] bg-[var(--sx-surface)] px-3 py-1 text-[11.5px] text-[var(--sx-text-secondary)] hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)]"
+                      >
+                        Show 400 more lines ({activeFile.parsedFile.lines.length - visibleLineLimit} remaining)
+                      </button>
+                    </div>
+                  )}
+                  </>
                 ) : (
+                  <>
                   <table className="w-full table-fixed border-collapse">
                     <tbody>
-                      {activeFile.parsedFile.splitRows.map((row, idx) => {
+                      {activeFile.parsedFile.splitRows.slice(0, visibleLineLimit).map((row, idx) => {
                         if (row.isHunk) {
                           return (
                             <tr key={idx} className="bg-[var(--sx-surface)] text-[var(--sx-text-muted)]">
@@ -802,6 +911,18 @@ export const CodeReviewPane: React.FC<CodeReviewPaneProps> = ({
                       })}
                     </tbody>
                   </table>
+                  {activeFile.parsedFile.splitRows.length > visibleLineLimit && (
+                    <div className="border-t border-[var(--sx-border-subtle)] p-2 text-center font-sans">
+                      <button
+                        type="button"
+                        onClick={() => setVisibleLineLimit((n) => n + 400)}
+                        className="rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-subtle)] bg-[var(--sx-surface)] px-3 py-1 text-[11.5px] text-[var(--sx-text-secondary)] hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)]"
+                      >
+                        Show 400 more rows ({activeFile.parsedFile.splitRows.length - visibleLineLimit} remaining)
+                      </button>
+                    </div>
+                  )}
+                  </>
                 )}
               </div>
 

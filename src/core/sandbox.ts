@@ -76,7 +76,6 @@ export const COMMAND_SAFETY_REFERENCE: CommandSafetyReferenceGroup[] = [
 ];
 
 const SENSITIVE_FILE_PATTERNS = [
-  /(^|\/)\.env(\..+)?$/i,
   /(^|\/)\.git\/config$/i,
   /(^|\/)id_rsa(\.pub)?$/i,
   /(^|\/)id_ed25519(\.pub)?$/i,
@@ -218,12 +217,28 @@ const SAFE_DEV_BINARIES = new Set([
   'rustfmt',
   'javac',
   'java',
+  'kotlinc',
+  'kotlin',
   'make',
   'cmake',
+  'ninja',
+  'meson',
+  'ctest',
+  'pkg-config',
   'gcc',
   'g++',
   'clang',
+  'clang++',
   'clang-format',
+  'deno',
+  'bun',
+  'swift',
+  'swiftc',
+  'php',
+  'phpunit',
+  'ruby',
+  'rake',
+  'rspec',
   'shellcheck',
   'hadolint',
 ]);
@@ -924,6 +939,69 @@ export function parseSafeCommand(commandStr: string): { binary: string; args: st
     );
   }
   return segments[0];
+}
+
+/**
+ * Resolves Windows `.cmd` / `.bat` CLI shims (such as `npm`, `npx`, `pnpm`, `yarn`, `mvn`, `composer`)
+ * cleanly without enabling general shell interpolation on `spawn`.
+ */
+export function resolveSpawnTarget(
+  binary: string,
+  args: string[],
+  cwd?: string
+): { command: string; args: string[]; windowsHide: boolean } {
+  if (process.platform !== 'win32') {
+    return { command: binary, args, windowsHide: true };
+  }
+  const lower = path.basename(binary).toLowerCase();
+  // Support relative local node_modules/.bin/foo or Scripts/pytest calls on Windows via .cmd/.exe
+  if ((binary.includes('/') || binary.includes('\\')) && !lower.endsWith('.exe') && !lower.endsWith('.cmd') && !lower.endsWith('.bat') && cwd) {
+    const resolvedCmd = path.resolve(cwd, `${binary}.cmd`);
+    if (fs.existsSync(resolvedCmd)) {
+      return {
+        command: process.env.ComSpec || 'cmd.exe',
+        args: ['/d', '/s', '/c', resolvedCmd, ...args],
+        windowsHide: true,
+      };
+    }
+    const resolvedExe = path.resolve(cwd, `${binary}.exe`);
+    if (fs.existsSync(resolvedExe)) {
+      return { command: resolvedExe, args, windowsHide: true };
+    }
+  }
+  const WIN_CMD_SHIMS = new Set([
+    'npm',
+    'npx',
+    'pnpm',
+    'pnpx',
+    'yarn',
+    'yarnpkg',
+    'corepack',
+    'mvn',
+    'gradle',
+    'composer',
+    'bundle',
+    'bundler',
+    'gem',
+    'flutter',
+    'dart',
+    'tsc',
+    'tsx',
+    'vite',
+    'vitest',
+    'jest',
+    'eslint',
+    'prettier',
+    'next',
+  ]);
+  if (WIN_CMD_SHIMS.has(lower) || lower.endsWith('.cmd') || lower.endsWith('.bat')) {
+    return {
+      command: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', binary, ...args],
+      windowsHide: true,
+    };
+  }
+  return { command: binary, args, windowsHide: true };
 }
 
 function argsReferenceSensitiveFile(args: string[]): string | null {
@@ -1663,7 +1741,7 @@ function evaluateSingleCommandSegment(
     }
   }
 
-  if (baseBin === 'mvn' || baseBin === 'gradle' || baseBin === 'gradlew' || baseBin === 'dotnet') {
+  if (baseBin === 'mvn' || baseBin === 'gradle' || baseBin === 'gradlew' || baseBin === 'mvnw' || baseBin === 'dotnet') {
     if (args.some((a) => ['publish', 'deploy', 'nuget'].includes(a.toLowerCase()))) {
       return {
         action: 'require_approval',
@@ -1677,6 +1755,23 @@ function evaluateSingleCommandSegment(
       riskLevel: 'low',
       category: 'safe_dev_workflow',
       reason: `Non-harmful build/test command ("${baseBin}") is safe.`,
+    };
+  }
+
+  if (baseBin === 'composer' || baseBin === 'bundle' || baseBin === 'bundler' || baseBin === 'gem') {
+    if (['install', 'update', 'check', 'exec', 'show', 'list', 'test', 'validate'].includes(sub)) {
+      return {
+        action: autoSafe ? 'allow' : 'require_approval',
+        riskLevel: 'low',
+        category: 'safe_dev_workflow',
+        reason: `Workspace-local "${baseBin} ${sub}" dependency/test workflow is safe.`,
+      };
+    }
+    return {
+      action: 'require_approval',
+      riskLevel: sub === 'publish' || sub === 'push' ? 'critical' : 'high',
+      category: sub === 'publish' || sub === 'push' ? 'remote_git_or_publish' : 'package_mutation',
+      reason: `Package command ("${baseBin} ${sub}") requires your permission.`,
     };
   }
 

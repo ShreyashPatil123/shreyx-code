@@ -1,4 +1,4 @@
-import type { SessionMessage } from '../core/types';
+import type { ArtifactRecord, SessionMessage, SubagentRun } from '../core/types';
 
 export type MarkdownBlock =
   | { type: 'heading'; level: 1 | 2 | 3; text: string }
@@ -439,6 +439,17 @@ export function formatAgentError(rawContent: string): FormattedAgentError {
 }
 
 /**
+ * Condenses a formatted agent/worker error into a single readable string for compact UI rows.
+ */
+export function formatAgentErrorText(rawContent: string): string {
+  const formatted = formatAgentError(rawContent);
+  if (!formatted.title || formatted.summary.startsWith(formatted.title)) {
+    return formatted.summary;
+  }
+  return `${formatted.title}: ${formatted.summary}`;
+}
+
+/**
  * Produces Antigravity-style verb + target metadata for any tool execution message.
  */
 export function describeAntigravityStep(msg: SessionMessage): AntigravityStepDescriptor {
@@ -457,6 +468,32 @@ export function describeAntigravityStep(msg: SessionMessage): AntigravityStepDes
         target: filePath,
         detail: range,
         clickableFile: filePath || null,
+      };
+    }
+    case 'read_files': {
+      const paths = Array.isArray(args.paths) ? args.paths.map(String).filter(Boolean) : [];
+      const target =
+        paths.length > 0
+          ? `${paths.slice(0, 2).join(', ')}${paths.length > 2 ? ` +${paths.length - 2} more` : ''}`
+          : 'workspace files';
+      return {
+        category: 'analyze',
+        verb: `Analyzed ${paths.length || ''} file${paths.length === 1 ? '' : 's'}`.trim(),
+        target,
+        clickableFile: paths[0] || null,
+      };
+    }
+    case 'delegate_subtasks': {
+      const tasks = Array.isArray(args.tasks) ? args.tasks : [];
+      return {
+        category: 'plan',
+        verb: 'Delegated',
+        target: `${tasks.length || 1} parallel subagent${tasks.length === 1 ? '' : 's'}`,
+        detail: tasks
+          .slice(0, 3)
+          .map((t) => (t && typeof t === 'object' ? String((t as Record<string, unknown>).title ?? (t as Record<string, unknown>).role ?? 'worker') : 'worker'))
+          .join(' · '),
+        clickableFile: null,
       };
     }
     case 'list_files': {
@@ -700,6 +737,13 @@ export function collectTurnArtifactIds(turn: TimelineTurn): string[] {
   return ids;
 }
 
+function isSyntheticInternalContinuationMessage(msg: SessionMessage): boolean {
+  if (msg.role !== 'user') return false;
+  return /^Permission granted\.[\s\S]*Continue completing the task based on the tool result above\.\s*$/i.test(
+    msg.content.trim()
+  );
+}
+
 /**
  * Groups flat session messages into chronological user-prompt + agent-execution turns
  * so the UI can render each Antigravity agent response cleanly under its prompt.
@@ -709,6 +753,9 @@ export function groupMessagesIntoTurns(messages: SessionMessage[]): TimelineTurn
   let current: TimelineTurn | null = null;
 
   for (const msg of messages) {
+    if (isSyntheticInternalContinuationMessage(msg)) {
+      continue;
+    }
     if (msg.role === 'user') {
       current = { id: msg.id, userMessage: msg, items: [] };
       turns.push(current);
@@ -722,4 +769,107 @@ export function groupMessagesIntoTurns(messages: SessionMessage[]): TimelineTurn
   }
 
   return turns;
+}
+
+/**
+ * Resolves the earliest message timestamp (epoch ms) inside the first visible turn
+ * so artifacts/subagents created earlier in collapsed or unloaded history stay anchored above.
+ */
+export function getEarliestVisibleTimestampMs(visibleTurns: TimelineTurn[]): number | null {
+  for (const turn of visibleTurns) {
+    const candidate = turn.userMessage?.createdAt ?? turn.items[0]?.createdAt;
+    if (candidate) {
+      const ms = Date.parse(candidate);
+      if (Number.isFinite(ms)) return ms;
+    }
+  }
+  return null;
+}
+
+/**
+ * Splits unattached artifacts (not referenced by any currently visible turn) into:
+ * - `earlier`: artifacts created before the visible turn window (or attached to collapsed earlier turns),
+ *   so long-running implementation plans stay anchored above instead of sticking to the bottom.
+ * - `bottom`: unattached artifacts belonging to or newer than the visible tail.
+ */
+export function partitionArtifactsByTimeline(params: {
+  artifacts: ArtifactRecord[];
+  visibleAttachedArtifactIds: Set<string>;
+  earlierHiddenAttachedArtifactIds?: Set<string>;
+  earliestVisibleTsMs: number | null;
+}): {
+  earlier: ArtifactRecord[];
+  bottom: ArtifactRecord[];
+} {
+  const {
+    artifacts,
+    visibleAttachedArtifactIds,
+    earlierHiddenAttachedArtifactIds,
+    earliestVisibleTsMs,
+  } = params;
+
+  const earlier: ArtifactRecord[] = [];
+  const bottom: ArtifactRecord[] = [];
+
+  for (const art of artifacts) {
+    if (visibleAttachedArtifactIds.has(art.id)) continue;
+
+    if (earlierHiddenAttachedArtifactIds?.has(art.id)) {
+      earlier.push(art);
+      continue;
+    }
+
+    if (earliestVisibleTsMs !== null) {
+      const createdMs = Date.parse(art.createdAt || art.updatedAt);
+      if (Number.isFinite(createdMs) && createdMs < earliestVisibleTsMs) {
+        earlier.push(art);
+        continue;
+      }
+    }
+
+    bottom.push(art);
+  }
+
+  earlier.sort((a, b) => Date.parse(a.createdAt || a.updatedAt) - Date.parse(b.createdAt || b.updatedAt));
+  return { earlier, bottom };
+}
+
+/**
+ * Partitions parallel subagent batches so active/recent workers render cleanly right above
+ * the live tail & composer while older historical runs stay above collapsed earlier turns.
+ */
+export function partitionSubagentsByTimeline(params: {
+  subagents: SubagentRun[];
+  earliestVisibleTsMs: number | null;
+}): {
+  earlier: SubagentRun[];
+  tail: SubagentRun[];
+} {
+  const { subagents, earliestVisibleTsMs } = params;
+  if (subagents.length === 0) return { earlier: [], tail: [] };
+  if (earliestVisibleTsMs === null) return { earlier: [], tail: subagents };
+
+  // Keep whole batches together: if any worker in a batch is active or created in/after the visible window, show at tail
+  const batchToTail = new Map<string, boolean>();
+  for (const sub of subagents) {
+    const key = sub.batchId || `single_${sub.id}`;
+    const isActive = sub.status === 'running' || sub.status === 'queued';
+    const createdMs = Date.parse(sub.createdAt || sub.updatedAt);
+    const inTail = isActive || (Number.isFinite(createdMs) && createdMs >= earliestVisibleTsMs);
+    if (inTail || !batchToTail.has(key)) {
+      batchToTail.set(key, Boolean(batchToTail.get(key)) || inTail);
+    }
+  }
+
+  const earlier: SubagentRun[] = [];
+  const tail: SubagentRun[] = [];
+  for (const sub of subagents) {
+    const key = sub.batchId || `single_${sub.id}`;
+    if (batchToTail.get(key)) {
+      tail.push(sub);
+    } else {
+      earlier.push(sub);
+    }
+  }
+  return { earlier, tail };
 }

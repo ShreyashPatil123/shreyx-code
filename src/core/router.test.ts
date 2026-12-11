@@ -167,3 +167,24 @@ test('role override is respected when model satisfies capability and locality co
   assert.equal(decision.selectedModel.id, 'm_cloud_lite');
   assert.match(decision.reason, /role routing matrix/i);
 });
+
+test('two-speed taskTier routing prefers fast capable coder for fast_execution and flagship for planning', () => {
+  const providers = makeProviders();
+  // Simulate observed slow latency on heavyweight reasoning flagship
+  providers[0].models[0].avgLatencyMs = 14_500;
+  providers[0].models[1].avgLatencyMs = 350;
+
+  const planning = selectModelForTask(providers, { ...basePolicy, mode: 'best-available' }, {
+    role: 'orchestrator',
+    taskTier: 'planning',
+    requireToolCalling: true,
+  });
+  assert.equal(planning.selectedModel.id, 'm_cloud_pro');
+
+  const fastExec = selectModelForTask(providers, { ...basePolicy, mode: 'best-available' }, {
+    role: 'developer',
+    taskTier: 'fast_execution',
+    requireToolCalling: true,
+  });
+  assert.equal(fastExec.selectedModel.id, 'm_cloud_lite');
+});

@@ -7,10 +7,17 @@ import type {
   RoutingPolicy,
 } from './types';
 import { isFreeOnlyEligibleClassification } from './freeFinder/classifier';
-import { getIneligibleChatModelReason, isChatEligibleModelId } from './providers/modelClassification';
+import {
+  getIneligibleChatModelReason,
+  isChatEligibleModelId,
+  isSlowOrReasoningModel,
+} from './providers/modelClassification';
+
+export type TaskRoutingTier = 'planning' | 'fast_execution' | 'deep_debug';
 
 export interface RouteRequest {
   role: AgentRole;
+  taskTier?: TaskRoutingTier;
   requireToolCalling?: boolean;
   minContextTokens?: number;
   requireReasoning?: boolean;
@@ -108,7 +115,7 @@ export function selectModelForTask(
         continue;
       }
 
-      const score = scoreCandidate(model, provider, effectiveMode, req.role);
+      const score = scoreCandidate(model, provider, effectiveMode, req.role, req.taskTier);
       candidates.push({ model, provider, score });
     }
   }
@@ -202,18 +209,55 @@ function scoreCandidate(
   model: ModelDefinition,
   provider: ProviderWithStatus,
   mode: RoutingMode,
-  role: AgentRole
+  role: AgentRole,
+  taskTier?: TaskRoutingTier
 ): number {
   const inputCost = model.costPer1kInputUsd ?? (provider.locality === 'local' ? 0 : 0.002);
   const outputCost = model.costPer1kOutputUsd ?? (provider.locality === 'local' ? 0 : 0.008);
   const blendedCost = inputCost * 0.4 + outputCost * 0.6;
+  const isSlowModel = isSlowOrReasoningModel(model.modelId, model.capabilities);
   const latencyPenalty = Math.min(20, (model.avgLatencyMs ?? 800) / 150);
   const healthBonus = provider.lastStatus === 'healthy' ? 12 : provider.lastStatus === 'error' ? -25 : 0;
 
   const isReasoningHeavy =
-    role === 'planner' || role === 'architect' || role === 'debugger' || role === 'security_reviewer';
+    taskTier === 'planning' ||
+    taskTier === 'deep_debug' ||
+    role === 'planner' ||
+    role === 'architect' ||
+    role === 'debugger' ||
+    role === 'security_reviewer';
   const reasoningBonus = isReasoningHeavy && model.capabilities.reasoning ? 10 : 0;
   const toolBonus = model.capabilities.toolCalling ? model.toolReliability * 0.35 : -30;
+
+  if (taskTier === 'fast_execution') {
+    const effectiveLatencyMs = Math.max(
+      model.avgLatencyMs ?? 900,
+      isSlowModel && (!model.avgLatencyMs || model.avgLatencyMs < 1500) ? 9_500 : 0
+    );
+    const fastLatencyPenalty = Math.min(48, effectiveLatencyMs / 280);
+    const tinyModelPenalty = model.codingScore < 76 || model.toolReliability < 76 ? -28 : 0;
+    const fastBonus = !isSlowModel && effectiveLatencyMs <= 3500 ? 10 : 0;
+    const tierPreference =
+      mode === 'free-only'
+        ? model.freeClassification === 'LOCAL_SELF_HOSTED'
+          ? 12
+          : model.freeClassification === 'RECURRING_FREE'
+            ? 10
+            : 6
+        : 0;
+    const costScore = mode === 'cost-efficient' ? Math.max(0, 40 - blendedCost * 10000) : 0;
+    return (
+      tierPreference +
+      costScore +
+      fastBonus +
+      model.codingScore * 0.55 +
+      toolBonus +
+      healthBonus +
+      (model.capabilities.parallelToolCalls ? 5 : 0) +
+      tinyModelPenalty -
+      fastLatencyPenalty
+    );
+  }
 
   if (mode === 'free-only') {
     const tierPreference =

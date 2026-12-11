@@ -12,13 +12,19 @@ import {
   rewritePreviewJs,
   validatePreviewPort,
 } from './previewManager';
-import { computeProjectProgress } from '../components/ProjectProgressBar';
+import {
+  computeProjectProgress,
+  describeSubagentCurrentTask,
+  formatRunningTasksSummary,
+  getActiveDockAgents,
+} from '../components/ProjectProgressBar';
 import type {
   ArtifactRecord,
   ModelDefinition,
   PlanStep,
   ProviderWithStatus,
   RoutingPolicy,
+  SubagentRun,
 } from './types';
 
 function makeModel(overrides: Partial<ModelDefinition> = {}): ModelDefinition {
@@ -307,4 +313,57 @@ test('computeProjectProgress calculates completion percentage from PlanSteps and
   assert.equal(fallback.remainingCount, 1);
   assert.equal(fallback.totalCount, 3);
   assert.equal(fallback.percent, 67);
+});
+
+test('getActiveDockAgents and formatRunningTasksSummary surface live multi-agent tasks for the bottom dock', () => {
+  const mkSub = (overrides: Partial<SubagentRun> = {}): SubagentRun => ({
+    id: 'sub_1',
+    sessionId: 'sess_1',
+    parentAgentId: null,
+    role: 'developer',
+    title: 'Backend runtime',
+    batchId: 'batch_a',
+    task: 'Fix FastAPI router and run pytest',
+    modelId: 'google/gemini-4-hydrogen',
+    allowedTools: [],
+    depth: 1,
+    status: 'running',
+    outputSummary: '',
+    lockedFiles: ['apps/backend'],
+    liveStep: 'Step 4/20: run_command: pytest -q',
+    inputTokens: 0,
+    outputTokens: 0,
+    createdAt: '2026-12-11T11:40:00.000Z',
+    updatedAt: '2026-12-11T11:40:05.000Z',
+    ...overrides,
+  });
+
+  const s1 = mkSub();
+  const s2 = mkSub({
+    id: 'sub_2',
+    role: 'tester',
+    title: 'Frontend suite',
+    lockedFiles: ['apps/frontend'],
+    liveStep: 'Step 2/20: npm run lint',
+  });
+  const sOldCompleted = mkSub({
+    id: 'sub_old',
+    batchId: 'batch_old',
+    status: 'completed',
+    title: 'Old setup',
+  });
+
+  const active = getActiveDockAgents([sOldCompleted, s1, s2]);
+  assert.equal(active.running.length, 2);
+  assert.equal(active.all.length, 2);
+  assert.equal(describeSubagentCurrentTask(s1), 'run_command: pytest -q');
+  assert.equal(
+    formatRunningTasksSummary(active.running),
+    'Backend runtime: run_command: pytest -q · Frontend suite: npm run lint'
+  );
+
+  // When nothing is running anymore, no stale active tasks remain docked as running
+  const idle = getActiveDockAgents([sOldCompleted]);
+  assert.equal(idle.running.length, 0);
+  assert.equal(idle.all.length, 0);
 });

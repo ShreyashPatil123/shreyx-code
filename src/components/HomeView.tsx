@@ -17,6 +17,7 @@ import {
   NO_PROJECT_WORKSPACE_ID,
   type AgentRole,
   type ExecutionEnvironment,
+  type PermissionMode,
   type ReasoningEffort,
   type SessionRecord,
 } from '../core/types';
@@ -41,6 +42,8 @@ interface HomeViewProps {
   onPromptChange: (val: string) => void;
   runMode: 'autonomous' | 'plan_only';
   onRunModeChange: (mode: 'autonomous' | 'plan_only') => void;
+  permissionMode: PermissionMode;
+  onPermissionModeChange: (mode: PermissionMode) => void;
   selectedRole: AgentRole;
   onRoleChange: (role: AgentRole) => void;
   selectedModelOverride: string;
@@ -77,6 +80,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onPromptChange,
   runMode,
   onRunModeChange,
+  permissionMode,
+  onPermissionModeChange,
   selectedRole,
   onRoleChange,
   selectedModelOverride,
@@ -245,6 +250,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
           onPromptChange={onPromptChange}
           runMode={runMode}
           onRunModeChange={onRunModeChange}
+          permissionMode={permissionMode}
+          onPermissionModeChange={onPermissionModeChange}
           selectedRole={selectedRole}
           onRoleChange={onRoleChange}
           selectedModelOverride={selectedModelOverride}

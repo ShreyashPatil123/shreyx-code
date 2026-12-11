@@ -15,6 +15,7 @@ import {
   isSlowOrReasoningModel,
 } from './providers/modelClassification';
 import { selectModelForTask } from './router';
+import { OpenAICompatibleAdapter } from './providers/openaiCompatAdapter';
 import type { ProviderWithStatus, RoutingPolicy, SessionMessage, TaskHandoff } from './types';
 
 function makeProviders(): ProviderWithStatus[] {
@@ -624,6 +625,144 @@ test('compactConversationHistory never emits historical tool results as assistan
     true
   );
   assert.equal(isRawToolEchoCompletion('I have created the FastAPI database models in backend/models.py.'), false);
+});
+
+test('selectNextFailoverCandidate prefers fast models under fast_execution tier and OpenAICompatibleAdapter strips unsupported reasoning params on 400', async () => {
+  const providers: ProviderWithStatus[] = [
+    {
+      id: 'prov_nim',
+      name: 'NVIDIA NIM',
+      vendor: 'NVIDIA',
+      protocol: 'openai-compatible',
+      locality: 'cloud',
+      baseUrl: 'https://integrate.api.nvidia.com/v1',
+      apiKeyEnvVar: null,
+      enabled: true,
+      credentialConfigured: true,
+      lastTestedAt: null,
+      lastStatus: 'healthy',
+      lastError: null,
+      lastLatencyMs: 300,
+      createdAt: '',
+      updatedAt: '',
+      models: [
+        {
+          id: 'mdl_failed_ultra',
+          providerId: 'prov_nim',
+          modelId: 'nvidia/nemotron-3-ultra-550b-a55b',
+          displayName: 'Ultra 550B',
+          enabled: true,
+          isManual: false,
+          codingScore: 95,
+          toolReliability: 92,
+          avgLatencyMs: 4350,
+          capabilities: {
+            toolCalling: true,
+            structuredOutput: true,
+            streaming: true,
+            vision: false,
+            reasoning: true,
+            parallelToolCalls: true,
+            contextLength: 131072,
+          },
+        },
+        {
+          id: 'mdl_slow_kimi',
+          providerId: 'prov_nim',
+          modelId: 'moonshotai/kimi-k3.1-pro',
+          displayName: 'Kimi K3.1 Pro',
+          enabled: true,
+          isManual: false,
+          codingScore: 93,
+          toolReliability: 92,
+          avgLatencyMs: 28000,
+          capabilities: {
+            toolCalling: true,
+            structuredOutput: true,
+            streaming: true,
+            vision: false,
+            reasoning: true,
+            parallelToolCalls: true,
+            contextLength: 131072,
+          },
+        },
+        {
+          id: 'mdl_fast_flash',
+          providerId: 'prov_nim',
+          modelId: 'minimaxai/minimax-m3.1-flash',
+          displayName: 'MiniMax Flash',
+          enabled: true,
+          isManual: false,
+          codingScore: 84,
+          toolReliability: 84,
+          avgLatencyMs: 850,
+          capabilities: {
+            toolCalling: true,
+            structuredOutput: true,
+            streaming: true,
+            vision: false,
+            reasoning: false,
+            parallelToolCalls: true,
+            contextLength: 131072,
+          },
+        },
+      ],
+    },
+  ];
+
+  const fastNext = selectNextFailoverCandidate({
+    providers,
+    currentProviderId: 'prov_nim',
+    triedModelIds: new Set(['mdl_failed_ultra']),
+    requireToolCalling: true,
+    effectiveMode: 'best-available',
+    freeOnlyActive: false,
+    taskTier: 'fast_execution',
+  });
+  assert.ok(fastNext);
+  assert.equal(fastNext.model.id, 'mdl_fast_flash');
+
+  // Verify OpenAICompatibleAdapter sends chat_template_kwargs.enable_thinking=false on low effort NIM call
+  // and transparently strips it once if a model endpoint rejects extra fields with HTTP 400
+  const adapter = new OpenAICompatibleAdapter();
+  const seenBodies: Array<Record<string, unknown>> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url, init) => {
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    seenBodies.push(parsed);
+    if (seenBodies.length === 1) {
+      return new Response(
+        JSON.stringify({ error: { message: 'extra_forbidden: chat_template_kwargs is not allowed' } }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: 'Done cleanly' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const res = await adapter.complete(
+      {
+        provider: providers[0],
+        model: providers[0].models[1], // kimi-k3.1-pro
+        systemPrompt: 'System',
+        messages: [{ role: 'user', content: 'Hi' }],
+        reasoningEffort: 'low',
+      },
+      'test-key'
+    );
+    assert.equal(res.text, 'Done cleanly');
+    assert.equal(seenBodies.length, 2);
+    assert.deepEqual(seenBodies[0].chat_template_kwargs, { enable_thinking: false });
+    assert.equal(seenBodies[1].chat_template_kwargs, undefined);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
 

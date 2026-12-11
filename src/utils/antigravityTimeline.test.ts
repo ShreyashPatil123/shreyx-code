@@ -7,11 +7,14 @@ import {
   extractArtifactIdFromMessage,
   formatAgentError,
   formatDurationSeconds,
+  getEarliestVisibleTimestampMs,
   groupMessagesIntoTurns,
   parseInlineTokens,
   parseMarkdownBlocks,
+  partitionArtifactsByTimeline,
+  partitionSubagentsByTimeline,
 } from './antigravityTimeline';
-import type { SessionMessage } from '../core/types';
+import type { ArtifactRecord, SessionMessage, SubagentRun } from '../core/types';
 
 describe('Antigravity Response Timeline & Markdown Utilities', () => {
   it('parses headings, lists, checklists, tables, blockquotes, and streaming code blocks cleanly', () => {
@@ -166,5 +169,125 @@ describe('Antigravity Response Timeline & Markdown Utilities', () => {
     assert.equal(turns.length, 2);
     assert.deepEqual(collectTurnArtifactIds(turns[0]), ['art_1']);
     assert.deepEqual(collectTurnArtifactIds(turns[1]), []);
+  });
+
+  it('anchors earlier unloaded/collapsed artifacts above visible turns instead of sticking them to the bottom', () => {
+    const mkArtifact = (
+      id: string,
+      type: ArtifactRecord['type'],
+      title: string,
+      status: ArtifactRecord['status'],
+      createdAt: string
+    ): ArtifactRecord => ({
+      id,
+      projectId: 'proj_1',
+      sessionId: 's1',
+      taskId: null,
+      type,
+      title,
+      summary: `${title} summary`,
+      contentMarkdown: `# ${title}`,
+      simpleExplanation: '',
+      diagrams: [],
+      citations: [],
+      status,
+      version: 1,
+      exportedPath: null,
+      comments: [],
+      createdAt,
+      updatedAt: createdAt,
+    });
+    const planCreatedEarly = mkArtifact(
+      'art_early_plan',
+      'implementation_plan',
+      'CampusOS Platform - Implementation Plan',
+      'in_progress',
+      '2026-12-11T03:47:31.694Z'
+    );
+    const collapsedTurnArtifact = mkArtifact(
+      'art_collapsed_turn',
+      'implementation_plan',
+      'Collapsed Spec',
+      'approved',
+      '2026-12-11T10:50:00.000Z'
+    );
+    const newTailArtifact = mkArtifact(
+      'art_recent_tail',
+      'walkthrough',
+      'Final Walkthrough',
+      'approved',
+      '2026-12-11T11:30:00.000Z'
+    );
+
+    const earliestVisibleTsMs = getEarliestVisibleTimestampMs([
+      {
+        id: 'turn_visible_1',
+        userMessage: {
+          id: 'turn_visible_1',
+          sessionId: 's1',
+          role: 'user',
+          agentRole: 'orchestrator',
+          phase: 'execute',
+          content: 'Continue',
+          createdAt: '2026-12-11T11:00:00.000Z',
+        },
+        items: [],
+      },
+    ]);
+    assert.equal(earliestVisibleTsMs, Date.parse('2026-12-11T11:00:00.000Z'));
+
+    const res = partitionArtifactsByTimeline({
+      artifacts: [planCreatedEarly, collapsedTurnArtifact, newTailArtifact],
+      visibleAttachedArtifactIds: new Set<string>(),
+      earlierHiddenAttachedArtifactIds: new Set(['art_collapsed_turn']),
+      earliestVisibleTsMs,
+    });
+    assert.deepEqual(
+      res.earlier.map((a) => a.id),
+      ['art_early_plan', 'art_collapsed_turn']
+    );
+    assert.deepEqual(
+      res.bottom.map((a) => a.id),
+      ['art_recent_tail']
+    );
+  });
+
+  it('keeps active or tail-window parallel subagent batches near the live tail and older batches above', () => {
+    const earliestVisibleTsMs = Date.parse('2026-12-11T11:00:00.000Z');
+    const mkSub = (id: string, batchId: string, status: SubagentRun['status'], createdAt: string): SubagentRun => ({
+      id,
+      sessionId: 's1',
+      parentAgentId: null,
+      role: 'developer',
+      batchId,
+      task: 'Work',
+      modelId: 'model',
+      allowedTools: [],
+      depth: 1,
+      status,
+      outputSummary: '',
+      lockedFiles: [],
+      inputTokens: 0,
+      outputTokens: 0,
+      createdAt,
+      updatedAt: createdAt,
+    });
+
+    const oldCompleted = mkSub('s_old', 'batch_old', 'completed', '2026-12-11T04:00:00.000Z');
+    const oldRunningBatch = mkSub('s_run', 'batch_active', 'running', '2026-12-11T10:59:00.000Z');
+    const newTailDone = mkSub('s_new', 'batch_new', 'completed', '2026-12-11T11:05:00.000Z');
+
+    const part = partitionSubagentsByTimeline({
+      subagents: [oldCompleted, oldRunningBatch, newTailDone],
+      earliestVisibleTsMs,
+    });
+    assert.deepEqual(
+      part.earlier.map((s) => s.id),
+      ['s_old']
+    );
+    assert.deepEqual(
+      part.tail.map((s) => s.id),
+      ['s_run', 's_new']
+    );
   });
 });

@@ -19,6 +19,7 @@ import type {
   EvaluationRun,
   ExecutionPhase,
   ModelDefinition,
+  PermissionMode,
   ProjectFolder,
   ProjectIconId,
   ProjectRecord,
@@ -35,6 +36,8 @@ import type {
   SessionRecord,
   ClarifyingQuestionItem,
   QuestionAnswerItem,
+  SubagentActivityEntry,
+  SubagentCheckEntry,
   SubagentRun,
   TaskHandoff,
   UserQuestionRequest,
@@ -456,6 +459,19 @@ export class ShreyXDatabase {
     safeAddColumn('sessions', "execution_target TEXT NOT NULL DEFAULT 'local'");
     safeAddColumn('sessions', 'worktree_path TEXT');
     safeAddColumn('sessions', 'worktree_branch TEXT');
+    safeAddColumn('sessions', "permission_mode TEXT NOT NULL DEFAULT 'auto'");
+
+    // Subagent live telemetry & merge summary migrations
+    safeAddColumn('subagent_runs', 'title TEXT');
+    safeAddColumn('subagent_runs', 'batch_id TEXT');
+    safeAddColumn('subagent_runs', 'live_step TEXT');
+    safeAddColumn('subagent_runs', 'step_count INTEGER NOT NULL DEFAULT 0');
+    safeAddColumn('subagent_runs', 'max_steps INTEGER NOT NULL DEFAULT 20');
+    safeAddColumn('subagent_runs', 'duration_ms INTEGER');
+    safeAddColumn('subagent_runs', "changed_files_json TEXT NOT NULL DEFAULT '[]'");
+    safeAddColumn('subagent_runs', "checks_run_json TEXT NOT NULL DEFAULT '[]'");
+    safeAddColumn('subagent_runs', "recent_activities_json TEXT NOT NULL DEFAULT '[]'");
+    safeAddColumn('subagent_runs', 'merge_summary TEXT');
 
     // Remove the old hardcoded 12-step default cap so existing sessions also run continuously until completion
     try {
@@ -1335,6 +1351,19 @@ export class ShreyXDatabase {
     return Number(res.changes) > 0;
   }
 
+  /** Updates observed rolling EMA inference latency (ms) so fast-tier routing prefers genuinely fast models. */
+  updateModelObservedLatency(id: string, observedLatencyMs: number): void {
+    if (!id || !Number.isFinite(observedLatencyMs) || observedLatencyMs <= 0) return;
+    const clamped = Math.max(100, Math.min(120_000, Math.round(observedLatencyMs)));
+    const row = this.db.prepare('SELECT avg_latency_ms FROM models WHERE id = ?').get(id) as
+      | { avg_latency_ms?: number | null }
+      | undefined;
+    if (!row) return;
+    const prev = row.avg_latency_ms !== null && row.avg_latency_ms !== undefined ? Number(row.avg_latency_ms) : 0;
+    const next = prev > 0 ? Math.round(prev * 0.65 + clamped * 0.35) : clamped;
+    this.db.prepare('UPDATE models SET avg_latency_ms = ? WHERE id = ?').run(next, id);
+  }
+
   // ---- Routing Policy ----
   getRoutingPolicy(): RoutingPolicy {
     const row = this.db.prepare('SELECT * FROM routing_policy WHERE id = 1').get() as Record<string, unknown>;
@@ -1412,6 +1441,7 @@ export class ShreyXDatabase {
     projectId: string;
     title: string;
     mode?: 'autonomous' | 'plan_only';
+    permissionMode?: PermissionMode;
     routingMode?: RoutingMode;
     maxIterations?: number;
     executionTarget?: 'local' | 'worktree';
@@ -1422,21 +1452,24 @@ export class ShreyXDatabase {
     const ts = nowIso();
     const handoff = createEmptyHandoff(input.title);
     const executionTarget = input.executionTarget === 'worktree' ? 'worktree' : 'local';
+    const permissionMode: PermissionMode =
+      input.permissionMode === 'default' || input.permissionMode === 'turbo' ? input.permissionMode : 'auto';
     this.db
       .prepare(
         `INSERT INTO sessions (
-          id, project_id, title, status, mode, active_model_id, routing_mode,
+          id, project_id, title, status, mode, permission_mode, active_model_id, routing_mode,
           iteration_count, max_iterations, total_input_tokens, total_output_tokens,
           estimated_cost_usd, handoff_json, archived, execution_target, worktree_path, worktree_branch,
           created_at, updated_at
         )
-        VALUES (?, ?, ?, 'idle', ?, NULL, ?, 0, ?, 0, 0, 0, ?, 0, ?, ?, ?, ?, ?)`
+        VALUES (?, ?, ?, 'idle', ?, ?, NULL, ?, 0, ?, 0, 0, 0, ?, 0, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
         input.projectId,
         input.title.trim() || 'Untitled Engineering Session',
         input.mode ?? 'autonomous',
+        permissionMode,
         input.routingMode ?? this.getRoutingPolicy().mode,
         input.maxIterations ?? 0,
         JSON.stringify(handoff),
@@ -1456,6 +1489,7 @@ export class ShreyXDatabase {
       title: string;
       status: ExecutionPhase;
       mode: 'autonomous' | 'plan_only';
+      permissionMode: PermissionMode;
       activeModelId: string | null;
       routingMode: RoutingMode;
       iterationCount: number;
@@ -1475,7 +1509,7 @@ export class ShreyXDatabase {
     this.db
       .prepare(
         `UPDATE sessions SET
-          title = ?, status = ?, mode = ?, active_model_id = ?, routing_mode = ?,
+          title = ?, status = ?, mode = ?, permission_mode = ?, active_model_id = ?, routing_mode = ?,
           iteration_count = ?, total_input_tokens = ?, total_output_tokens = ?,
           estimated_cost_usd = ?, handoff_json = ?, archived = ?,
           execution_target = ?, worktree_path = ?, worktree_branch = ?, updated_at = ?
@@ -1485,6 +1519,7 @@ export class ShreyXDatabase {
         patch.title !== undefined ? patch.title.trim() || existing.title : existing.title,
         patch.status ?? existing.status,
         patch.mode ?? existing.mode,
+        patch.permissionMode ?? existing.permissionMode,
         patch.activeModelId !== undefined ? patch.activeModelId : existing.activeModelId,
         patch.routingMode ?? existing.routingMode,
         patch.iterationCount ?? existing.iterationCount,
@@ -1539,6 +1574,8 @@ export class ShreyXDatabase {
       title: String(r.title),
       status: String(r.status) as ExecutionPhase,
       mode: String(r.mode) as 'autonomous' | 'plan_only',
+      permissionMode:
+        r.permission_mode === 'default' || r.permission_mode === 'turbo' ? r.permission_mode : 'auto',
       activeModelId: r.active_model_id ? String(r.active_model_id) : null,
       routingMode: String(r.routing_mode) as RoutingMode,
       iterationCount: Number(r.iteration_count ?? 0),
@@ -1556,10 +1593,26 @@ export class ShreyXDatabase {
     };
   }
 
-  listMessages(sessionId: string): SessionMessage[] {
-    const rows = this.db
-      .prepare('SELECT * FROM session_messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC')
-      .all(sessionId) as Array<Record<string, unknown>>;
+  countMessages(sessionId: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) as c FROM session_messages WHERE session_id = ?')
+      .get(sessionId) as { c?: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  listMessages(sessionId: string, options?: { limit?: number }): SessionMessage[] {
+    const limit = options?.limit && options.limit > 0 ? Math.floor(options.limit) : null;
+    const rows = limit
+      ? ((this.db
+          .prepare(
+            `SELECT * FROM (
+               SELECT *, rowid AS _rid FROM session_messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+             ) ORDER BY created_at ASC, _rid ASC`
+          )
+          .all(sessionId, limit) as Array<Record<string, unknown>>))
+      : ((this.db
+          .prepare('SELECT * FROM session_messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC')
+          .all(sessionId) as Array<Record<string, unknown>>));
     return rows.map((r) => ({
       id: String(r.id),
       sessionId: String(r.session_id),
@@ -1869,14 +1922,16 @@ export class ShreyXDatabase {
     const ts = nowIso();
     this.db
       .prepare(
-        `INSERT INTO subagent_runs (id, session_id, parent_agent_id, role, task, model_id, allowed_tools_json, depth, status, output_summary, artifact_path, locked_files_json, input_tokens, output_tokens, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO subagent_runs (id, session_id, parent_agent_id, role, title, batch_id, task, model_id, allowed_tools_json, depth, status, output_summary, artifact_path, locked_files_json, input_tokens, output_tokens, live_step, step_count, max_steps, duration_ms, changed_files_json, checks_run_json, recent_activities_json, merge_summary, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
         input.sessionId,
         input.parentAgentId,
         input.role,
+        input.title ?? null,
+        input.batchId ?? null,
         input.task,
         input.modelId,
         JSON.stringify(input.allowedTools),
@@ -1887,6 +1942,14 @@ export class ShreyXDatabase {
         JSON.stringify(input.lockedFiles),
         input.inputTokens,
         input.outputTokens,
+        input.liveStep ?? null,
+        input.stepCount ?? 0,
+        input.maxSteps ?? 20,
+        input.durationMs ?? null,
+        JSON.stringify(input.changedFiles ?? []),
+        JSON.stringify(input.checksRun ?? []),
+        JSON.stringify(input.recentActivities ?? []),
+        input.mergeSummary ?? null,
         ts,
         ts
       );
@@ -1904,11 +1967,21 @@ export class ShreyXDatabase {
     id: string,
     patch: Partial<{
       status: SubagentRun['status'];
+      title: string;
+      modelId: string;
       outputSummary: string;
       artifactPath: string;
       lockedFiles: string[];
       inputTokens: number;
       outputTokens: number;
+      liveStep: string;
+      stepCount: number;
+      maxSteps: number;
+      durationMs: number;
+      changedFiles: string[];
+      checksRun: SubagentCheckEntry[];
+      recentActivities: SubagentActivityEntry[];
+      mergeSummary: string;
     }>
   ): SubagentRun | null {
     const existing = this.getSubagent(id);
@@ -1916,16 +1989,26 @@ export class ShreyXDatabase {
     const ts = nowIso();
     this.db
       .prepare(
-        `UPDATE subagent_runs SET status = ?, output_summary = ?, artifact_path = ?, locked_files_json = ?, input_tokens = ?, output_tokens = ?, updated_at = ?
+        `UPDATE subagent_runs SET status = ?, title = ?, model_id = ?, output_summary = ?, artifact_path = ?, locked_files_json = ?, input_tokens = ?, output_tokens = ?, live_step = ?, step_count = ?, max_steps = ?, duration_ms = ?, changed_files_json = ?, checks_run_json = ?, recent_activities_json = ?, merge_summary = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
         patch.status ?? existing.status,
+        patch.title ?? existing.title ?? null,
+        patch.modelId ?? existing.modelId,
         patch.outputSummary ?? existing.outputSummary,
         patch.artifactPath ?? existing.artifactPath ?? null,
         JSON.stringify(patch.lockedFiles ?? existing.lockedFiles),
         patch.inputTokens ?? existing.inputTokens,
         patch.outputTokens ?? existing.outputTokens,
+        patch.liveStep ?? existing.liveStep ?? null,
+        patch.stepCount ?? existing.stepCount ?? 0,
+        patch.maxSteps ?? existing.maxSteps ?? 20,
+        patch.durationMs ?? existing.durationMs ?? null,
+        JSON.stringify(patch.changedFiles ?? existing.changedFiles ?? []),
+        JSON.stringify(patch.checksRun ?? existing.checksRun ?? []),
+        JSON.stringify(patch.recentActivities ?? existing.recentActivities ?? []),
+        patch.mergeSummary ?? existing.mergeSummary ?? null,
         ts,
         id
       );
@@ -1933,21 +2016,38 @@ export class ShreyXDatabase {
   }
 
   private mapSubagent(r: Record<string, unknown>): SubagentRun {
+    const safeJson = <T>(raw: unknown, fallback: T): T => {
+      try {
+        return raw ? (JSON.parse(String(raw)) as T) : fallback;
+      } catch {
+        return fallback;
+      }
+    };
     return {
       id: String(r.id),
       sessionId: String(r.session_id),
       parentAgentId: r.parent_agent_id ? String(r.parent_agent_id) : null,
       role: String(r.role) as AgentRole,
+      title: r.title ? String(r.title) : undefined,
+      batchId: r.batch_id ? String(r.batch_id) : undefined,
       task: String(r.task),
       modelId: String(r.model_id),
-      allowedTools: JSON.parse(String(r.allowed_tools_json ?? '[]')),
+      allowedTools: safeJson<string[]>(r.allowed_tools_json, []),
       depth: Number(r.depth ?? 1),
       status: String(r.status) as SubagentRun['status'],
       outputSummary: String(r.output_summary ?? ''),
       artifactPath: r.artifact_path ? String(r.artifact_path) : undefined,
-      lockedFiles: JSON.parse(String(r.locked_files_json ?? '[]')),
+      lockedFiles: safeJson<string[]>(r.locked_files_json, []),
       inputTokens: Number(r.input_tokens ?? 0),
       outputTokens: Number(r.output_tokens ?? 0),
+      liveStep: r.live_step ? String(r.live_step) : undefined,
+      stepCount: r.step_count !== null && r.step_count !== undefined ? Number(r.step_count) : undefined,
+      maxSteps: r.max_steps !== null && r.max_steps !== undefined ? Number(r.max_steps) : undefined,
+      durationMs: r.duration_ms !== null && r.duration_ms !== undefined ? Number(r.duration_ms) : undefined,
+      changedFiles: safeJson<string[]>(r.changed_files_json, []),
+      checksRun: safeJson<SubagentCheckEntry[]>(r.checks_run_json, []),
+      recentActivities: safeJson<SubagentActivityEntry[]>(r.recent_activities_json, []),
+      mergeSummary: r.merge_summary ? String(r.merge_summary) : undefined,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     };
