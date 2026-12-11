@@ -30,6 +30,7 @@ interface SecondaryDraft {
 
 interface CreateProjectModalProps {
   open: boolean;
+  initialTab?: CreationTab;
   defaultProjectsDir: string;
   existingCategories?: string[];
   onClose: () => void;
@@ -55,13 +56,14 @@ function joinPreviewPath(parentDir: string, folderName: string): string {
 
 export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   open,
+  initialTab = 'new_folder',
   defaultProjectsDir,
   existingCategories = [],
   onClose,
   onCreated,
   onOpenGitHubConnections,
 }) => {
-  const [tab, setTab] = useState<CreationTab>('new_folder');
+  const [tab, setTab] = useState<CreationTab>(initialTab);
 
   // Shared metadata
   const [name, setName] = useState('');
@@ -104,6 +106,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   // Reset form when opened
   useEffect(() => {
     if (!open) return;
+    setTab(initialTab);
     setError(null);
     setSubmitting(false);
     setName('');
@@ -126,7 +129,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     setDraftSecondaryPath('');
     setDraftSecondaryName('');
     setDraftSecondaryRole('secondary');
-  }, [open, defaultProjectsDir]);
+  }, [open, initialTab, defaultProjectsDir]);
 
   // Escape to close
   useEffect(() => {

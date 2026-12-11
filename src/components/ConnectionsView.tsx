@@ -44,7 +44,7 @@ import type { ProviderWithStatus } from '../core/types';
 import { McpMarketplacePanel } from './McpMarketplacePanel';
 import { PluginsMarketplacePanel } from './PluginsMarketplacePanel';
 import { ActionMenu, Button, VerticalSectionNav, type VerticalNavItem } from './ui/Controls';
-import { auth as firebaseAuth, saveFirestoreProfile, signOutFirebase } from '../lib/firebase';
+import { auth as firebaseAuth, deleteFirebaseAccountData, saveFirestoreProfile, signOutFirebase } from '../lib/firebase';
 
 export type ConnectionsTab = 'overview' | 'accounts' | 'github' | 'mcp' | 'plugins' | 'providers' | 'device';
 export type ConnectionsTabId = ConnectionsTab;
@@ -614,10 +614,20 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
 
   const handleDeleteAccount = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!deletePassword) return;
+    const isPasswordAccount = authState?.account?.authProvider === 'password';
+    if (!deletePassword.trim()) return;
+    if (!isPasswordAccount && deletePassword.trim().toUpperCase() !== 'DELETE') {
+      onNotify('error', 'Type DELETE to confirm deleting your account.');
+      return;
+    }
     setAccountBusy(true);
     try {
-      await ecosystemApi.deleteAccount(deletePassword);
+      await ecosystemApi.deleteAccount(
+        isPasswordAccount
+          ? { currentPassword: deletePassword }
+          : { confirmPhrase: deletePassword.trim() }
+      );
+      await deleteFirebaseAccountData();
       setDeletePassword('');
       await onRefreshAuth();
       onNotify('info', 'ShreyX account deleted. Device connections were preserved.');
@@ -1739,18 +1749,32 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
                     {showDangerZone && (
                       <form onSubmit={handleDeleteAccount} className="space-y-3 border-t border-[var(--sx-border-subtle)] px-4 py-3">
                         <p className="text-[12px] text-[var(--sx-text-muted)]">
-                          Permanently deletes this ShreyX account. Device-level GitHub and MCP connections are not deleted.
+                          Permanently deletes this ShreyX account and signs you out. Device-level GitHub and MCP connections are not deleted.
                         </p>
                         <div className="flex flex-wrap items-center gap-2">
                           <input
-                            type="password"
+                            type={authState.account.authProvider === 'password' ? 'password' : 'text'}
                             required
                             value={deletePassword}
                             onChange={(e) => setDeletePassword(e.target.value)}
-                            placeholder="Confirm current password"
+                            placeholder={
+                              authState.account.authProvider === 'password'
+                                ? 'Confirm current password'
+                                : 'Type DELETE to confirm'
+                            }
                             className="h-8 min-w-[200px] flex-1 rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-subtle)] bg-[var(--sx-canvas)] px-2.5 text-[12.5px] text-[var(--sx-text-primary)]"
                           />
-                          <Button type="submit" variant="danger" size="sm" disabled={accountBusy || !deletePassword}>
+                          <Button
+                            type="submit"
+                            variant="danger"
+                            size="sm"
+                            disabled={
+                              accountBusy ||
+                              (authState.account.authProvider === 'password'
+                                ? !deletePassword
+                                : deletePassword.trim().toUpperCase() !== 'DELETE')
+                            }
+                          >
                             Delete account
                           </Button>
                         </div>

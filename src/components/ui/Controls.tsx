@@ -283,7 +283,7 @@ export interface SegmentedTabItem<T extends string> {
   id: T;
   label: string;
   icon?: React.ComponentType<{ className?: string }>;
-  badge?: number | null;
+  badge?: number | string | null;
   hideLabelOnCompact?: boolean;
 }
 
@@ -329,9 +329,11 @@ export function SegmentedTabs<T extends string>({
           >
             {Icon && <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
             <span className={item.hideLabelOnCompact ? 'hidden xl:inline' : ''}>{item.label}</span>
-            {item.badge !== undefined && item.badge !== null && item.badge > 0 && (
-              <span className="font-mono text-[10px] text-[var(--sx-accent)] tabular-nums">{item.badge}</span>
-            )}
+            {item.badge !== undefined &&
+              item.badge !== null &&
+              (typeof item.badge === 'number' ? item.badge > 0 : item.badge.length > 0) && (
+                <span className="font-mono text-[10px] text-[var(--sx-accent)] tabular-nums">{item.badge}</span>
+              )}
           </button>
         );
       })}

@@ -93,8 +93,9 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    const errCode = (data as { code?: string }).code;
     const message = (data as { error?: string }).error || `Request failed (HTTP ${res.status})`;
-    if (res.status === 401) {
+    if (res.status === 401 && errCode === 'AUTH_REQUIRED') {
       unauthorizedHandler?.(message);
     } else if (!url.startsWith('/api/debug/logs')) {
       reportClientDiagnostic({
@@ -107,7 +108,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
     const err = new Error(message) as Error & { status?: number; code?: string };
     err.status = res.status;
-    err.code = (data as { code?: string }).code;
+    err.code = errCode;
     throw err;
   }
   return data as T;
@@ -523,10 +524,20 @@ export const api = {
     locality: ProviderLocality;
     baseUrl: string;
     apiKeyEnvVar: string | null;
+    apiKey?: string;
+    modelId?: string;
+    autoTest?: boolean;
     enabled?: boolean;
-  }) => requestJson<{ provider: ProviderWithStatus }>('/api/providers', { method: 'POST', body: JSON.stringify(body) }),
+  }) =>
+    requestJson<{
+      provider: ProviderWithStatus;
+      testResult?: { ok: boolean; latencyMs: number; discoveredModels: unknown[]; error?: string } | null;
+    }>('/api/providers', { method: 'POST', body: JSON.stringify(body) }),
   updateProvider: (id: string, patch: Record<string, unknown>) =>
-    requestJson<{ provider: ProviderWithStatus }>(`/api/providers/${encodeURIComponent(id)}`, {
+    requestJson<{
+      provider: ProviderWithStatus;
+      testResult?: { ok: boolean; latencyMs: number; discoveredModels: unknown[]; error?: string } | null;
+    }>(`/api/providers/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
@@ -572,7 +583,8 @@ export const api = {
         : `/api/sessions?includeArchived=${includeArchived}`
     ),
   createSession: (body: {
-    projectId: string;
+    projectId?: string;
+    noProject?: boolean;
     title: string;
     mode?: 'autonomous' | 'plan_only';
     routingMode?: RoutingMode;
@@ -584,17 +596,26 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
+  attachSessionProject: (id: string, projectId: string) =>
+    requestJson<{ session: SessionRecord; project: EnrichedProjectClient }>(
+      `/api/sessions/${encodeURIComponent(id)}/project`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ projectId }),
+      }
+    ),
   deleteSession: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   runSessionTurn: (
     sessionId: string,
     body: {
-      prompt: string;
+      prompt?: string;
       mode: 'autonomous' | 'plan_only';
       role?: AgentRole;
       modelOverrideId?: string | null;
       reasoningEffort?: ReasoningEffort;
+      resumeFromCheckpoint?: boolean;
     }
   ) =>
     requestJson<{ ok: boolean; status: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/run`, {

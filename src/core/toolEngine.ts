@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
 import type { CanonicalToolDefinition } from './providers/types';
 import type {
   AgentRole,
@@ -36,8 +35,14 @@ import {
   listGitBranches,
 } from './gitManager';
 import { createLocalSnapshot } from './snapshotManager';
-
-const execFileAsync = promisify(execFile);
+import { createProjectWorkspace } from './projectService';
+import {
+  buildPreviewProxyUrl,
+  previewServerManager,
+  validatePreviewPort,
+  type BrowserPreviewEvent,
+} from './previewManager';
+import { normalizeToolArguments } from './selfHealer';
 
 const IGNORED_DIRS = new Set([
   'node_modules',
@@ -75,6 +80,8 @@ export interface LiveFileActivityEvent {
   durationMs?: number;
   diffAvailable?: boolean;
   summary?: string;
+  /** Optional freshly written file content pushed over live SSE for instant zero-latency editor updates */
+  content?: string;
 }
 
 export function detectFileLanguage(filePath: string): string {
@@ -106,6 +113,20 @@ export interface FileBackupEntry {
   timestamp: string;
 }
 
+export interface LiveCommandProgressEvent {
+  id: string;
+  command: string;
+  cwd: string;
+  status: 'running' | 'waiting' | 'completed' | 'failed';
+  phaseLabel: string;
+  elapsedMs: number;
+  outputTail: string;
+  exitCode?: number | null;
+  approvalId?: string | null;
+  startedAt: string;
+  updatedAt: string;
+}
+
 export interface ToolExecutionContext {
   project: ProjectRecord;
   sessionId: string;
@@ -114,12 +135,17 @@ export interface ToolExecutionContext {
   allowedTools?: string[];
   lockedFiles?: Set<string>;
   bypassApproval?: boolean;
+  approvalId?: string | null;
+  abortSignal?: AbortSignal;
   onPlanUpdate?: (steps: Array<{ title: string; description: string; role?: AgentRole; status?: string }>) => void;
   onVerificationRecord?: (entry: { command: string; passed: boolean; summary: string }) => void;
   onFileModified?: (relativePath: string) => void;
   onFileActivity?: (event: LiveFileActivityEvent) => void;
+  onCommandProgress?: (event: LiveCommandProgressEvent) => void;
+  onBrowserPreview?: (event: BrowserPreviewEvent) => void;
   onArtifactCreated?: (artifact: ArtifactRecord) => void;
   onArtifactUpdated?: (artifact: ArtifactRecord) => void;
+  onProjectPromoted?: (project: ProjectRecord) => void;
 }
 
 export interface ToolExecutionResult {
@@ -139,6 +165,23 @@ export interface ToolExecutionResult {
 }
 
 export const CORE_TOOL_DEFINITIONS: CanonicalToolDefinition[] = [
+  {
+    name: 'create_project_folder',
+    description:
+      'Create a new local project folder under the user\'s Projects directory (with Git initialized) and immediately switch the current chat session into that project folder. Use this in No-Project chats or whenever the user asks to create a new project folder while chatting.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Human-readable project name (e.g. "Todo App" or "Weather API").' },
+        folderName: {
+          type: 'string',
+          description: 'Optional folder slug (e.g. "todo-app"). Auto-derived from name if omitted.',
+        },
+        description: { type: 'string', description: 'Optional short project description.' },
+      },
+      required: ['name'],
+    },
+  },
   {
     name: 'list_files',
     description: 'List files and directories inside the authorized workspace directory.',
@@ -209,6 +252,47 @@ export const CORE_TOOL_DEFINITIONS: CanonicalToolDefinition[] = [
         path: { type: 'string', description: 'Relative path to delete.' },
       },
       required: ['path'],
+    },
+  },
+  {
+    name: 'open_browser_preview',
+    description:
+      'Launch a project dev/static server (or open a running local/public URL) and immediately display it live inside ShreyX Code\'s built-in Browser pane. Use this whenever the user asks to run, preview, or open a web app, or after completing a runnable web project.',
+    parameters: {
+      type: 'object',
+      properties: {
+        command: {
+          type: 'string',
+          description:
+            'Optional single command to start the local dev server (e.g. "npm run dev -- --host 127.0.0.1 --port 4173", "npx vite --host 127.0.0.1 --port 4173", "uvicorn app.main:app --host 127.0.0.1 --port 8000"). Omit if serving static files or opening an already-running URL.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional relative subdirectory inside the project to run the server in (e.g. "frontend").',
+        },
+        staticPath: {
+          type: 'string',
+          description:
+            'Optional relative folder or HTML file to serve directly via built-in static server (e.g. "dist", "public", or "index.html") when no dev server command is needed.',
+        },
+        url: {
+          type: 'string',
+          description:
+            'Optional already-running URL to open directly in the built-in Browser (e.g. "http://localhost:5173" or "https://example.com").',
+        },
+        port: {
+          type: 'integer',
+          description: 'Optional preferred local port (1024-65535, excluding 3000). Auto-selected if omitted.',
+        },
+        waitPath: {
+          type: 'string',
+          description: 'Optional path to probe until server responds (default "/").',
+        },
+        title: {
+          type: 'string',
+          description: 'Short label shown in the Browser pane header (e.g. "CampusOS App").',
+        },
+      },
     },
   },
   {
@@ -763,7 +847,7 @@ export class ToolEngine {
     relPath: string,
     operation: FileActivityOperation,
     status: 'in_progress' | 'completed' | 'failed',
-    extra?: { durationMs?: number; diffAvailable?: boolean; summary?: string }
+    extra?: { durationMs?: number; diffAvailable?: boolean; summary?: string; content?: string }
   ): void {
     if (!ctx.onFileActivity) return;
     ctx.onFileActivity({
@@ -816,11 +900,12 @@ export class ToolEngine {
 
   async execute(
     toolName: string,
-    args: Record<string, unknown>,
+    rawArgs: Record<string, unknown>,
     ctx: ToolExecutionContext
   ): Promise<ToolExecutionResult> {
     const start = Date.now();
     const actId = `fa_${++this.activitySeq}_${start}`;
+    const args = normalizeToolArguments(toolName, rawArgs);
 
     if (ctx.allowedTools && !ctx.allowedTools.includes(toolName)) {
       return {
@@ -882,6 +967,47 @@ export class ToolEngine {
       const activeRoot = ctx.activeRootOverride || ctx.project.rootPath;
 
       switch (toolName) {
+        case 'create_project_folder': {
+          if (!this.db) {
+            return {
+              ok: false,
+              output: 'Project workspace creation is unavailable because the database handle is not attached.',
+              durationMs: Date.now() - start,
+            };
+          }
+          const rawName = String(args.name ?? '').trim();
+          const rawFolderName = typeof args.folderName === 'string' ? args.folderName.trim() : undefined;
+          const rawDescription = typeof args.description === 'string' ? args.description.trim() : undefined;
+          if (!rawName) {
+            return {
+              ok: false,
+              output: 'Provide a non-empty project "name" when calling create_project_folder.',
+              durationMs: Date.now() - start,
+            };
+          }
+          this.emitActivity(ctx, actId, rawFolderName || rawName, 'creating', 'in_progress');
+          const created = await createProjectWorkspace(this.db, {
+            mode: 'new_folder',
+            name: rawName,
+            folderName: rawFolderName,
+            description: rawDescription,
+            initGit: true,
+          });
+          this.db.reassignSessionProject(ctx.sessionId, created.id);
+          ctx.project = created;
+          ctx.activeRootOverride = created.rootPath;
+          ctx.onProjectPromoted?.(created);
+          this.emitActivity(ctx, actId, created.name, 'creating', 'completed', {
+            durationMs: Date.now() - start,
+            summary: created.rootPath,
+          });
+          return {
+            ok: true,
+            output: `Created project folder "${created.name}" at ${created.rootPath} (projectId: ${created.id}, Git initialized) and switched this session into it. All subsequent write_file, edit_file, and run_command calls now run directly inside ${created.rootPath}.`,
+            durationMs: Date.now() - start,
+          };
+        }
+
         case 'list_files': {
           const dirArg = typeof args.directory === 'string' && args.directory.trim() ? args.directory : '.';
           const maxDepth = Math.max(1, Math.min(4, Number(args.maxDepth ?? 2)));
@@ -1035,6 +1161,7 @@ export class ToolEngine {
             durationMs: Date.now() - start,
             diffAvailable: true,
             summary: `${content.length} bytes`,
+            content: !isSensitiveFilePath(relPath) && content.length <= 160_000 ? content : undefined,
           });
           return {
             ok: true,
@@ -1097,6 +1224,7 @@ export class ToolEngine {
           this.emitActivity(ctx, actId, resolved.displayPath, 'editing', 'completed', {
             durationMs: Date.now() - start,
             diffAvailable: true,
+            content: !isSensitiveFilePath(relPath) && updated.length <= 160_000 ? updated : undefined,
           });
           return {
             ok: true,
@@ -1216,28 +1344,192 @@ export class ToolEngine {
             ? validateProjectEnvVars(ctx.project.settings.envVars)
             : { valid: true as const, sanitized: {} };
           const safeProjectEnv = projectEnvCheck.valid ? projectEnvCheck.sanitized : {};
-          const execEnv = {
+          const execEnv: NodeJS.ProcessEnv = {
             ...safeProjectEnv,
             PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
             HOME: process.env.HOME ?? '/tmp',
             NODE_ENV: safeProjectEnv.NODE_ENV ?? process.env.NODE_ENV ?? 'development',
             CI: 'true',
           };
+
+          const isLongRunningCmd =
+            /\b(install|ci|add|update|upgrade|build|compile|bundle|test|vitest|jest|pytest|playwright|cypress|pip|pip3|uv|poetry|cargo|go\s+build|go\s+test|next|vite|alembic|prisma)\b/i.test(
+              command
+            );
+          const timeoutMs = isLongRunningCmd ? 180_000 : 60_000;
+          const cmdStartedAt = new Date().toISOString();
+          const cmdId = `cmd_${actId}`;
+
+          const inferPhaseLabel = (cmd: string, recentOut: string, waiting: boolean): string => {
+            const lowerCmd = cmd.toLowerCase();
+            const lowerOut = recentOut.slice(-600).toLowerCase();
+            if (/\b(npm|pnpm|yarn|bun)\s+.*\b(install|i|ci|add|update)\b/.test(lowerCmd) || /\b(pip|pip3|uv|poetry)\s+.*\b(install|sync|add)\b/.test(lowerCmd)) {
+              if (lowerOut.includes('resolving') || lowerOut.includes('reify') || lowerOut.includes('collecting')) {
+                return 'Resolving packages...';
+              }
+              if (lowerOut.includes('downloading') || lowerOut.includes('fetching')) {
+                return 'Downloading packages...';
+              }
+              if (lowerOut.includes('building') || lowerOut.includes('linking')) {
+                return 'Installing & linking packages...';
+              }
+              return waiting ? 'Installing dependencies (waiting on registry)...' : 'Installing dependencies...';
+            }
+            if (/\b(build|compile|tsc|vite\s+build|next\s+build|cargo\s+build)\b/.test(lowerCmd)) {
+              return waiting ? 'Building project (compiling)...' : 'Building project...';
+            }
+            if (/\b(test|vitest|jest|pytest|playwright|cypress)\b/.test(lowerCmd)) {
+              return waiting ? 'Running test suite (waiting)...' : 'Running tests...';
+            }
+            if (/\b(lint|eslint|ruff|mypy|typecheck|check)\b/.test(lowerCmd)) {
+              return 'Checking code & types...';
+            }
+            return waiting ? 'Waiting for command output...' : 'Running command...';
+          };
+
+          let combinedLiveOutput = '';
+          let lastChunkAt = Date.now();
+          let lastEmitAt = 0;
+
+          const emitCmdProgress = (
+            status: LiveCommandProgressEvent['status'],
+            exitCode?: number | null,
+            force = false
+          ) => {
+            if (!ctx.onCommandProgress) return;
+            const now = Date.now();
+            if (!force && now - lastEmitAt < 220) return;
+            lastEmitAt = now;
+            const waiting = status === 'running' && now - lastChunkAt > 2500;
+            const effectiveStatus: LiveCommandProgressEvent['status'] = waiting ? 'waiting' : status;
+            const tail = redactSecrets(combinedLiveOutput).slice(-4000);
+            ctx.onCommandProgress({
+              id: cmdId,
+              command,
+              cwd: activeRoot,
+              status: effectiveStatus,
+              phaseLabel:
+                status === 'completed'
+                  ? 'Completed'
+                  : status === 'failed'
+                    ? 'Failed'
+                    : inferPhaseLabel(command, tail, waiting),
+              elapsedMs: now - start,
+              outputTail: tail,
+              exitCode: exitCode ?? null,
+              approvalId: ctx.approvalId ?? null,
+              startedAt: cmdStartedAt,
+              updatedAt: new Date(now).toISOString(),
+            });
+          };
+
+          emitCmdProgress('running', null, true);
+
+          const heartbeat = setInterval(() => {
+            emitCmdProgress('running', null, true);
+          }, 1000);
+
+          const runSegmentStreaming = (seg: { binary: string; args: string[] }): Promise<{ code: number; output: string }> =>
+            new Promise((resolve, reject) => {
+              const child = spawn(seg.binary, seg.args, {
+                cwd: activeRoot,
+                env: execEnv,
+                shell: false,
+                stdio: ['ignore', 'pipe', 'pipe'],
+              });
+              let segOut = '';
+              let settled = false;
+              let timedOut = false;
+
+              const finishErr = (err: Error) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                ctx.abortSignal?.removeEventListener('abort', onAbort);
+                reject(err);
+              };
+
+              const onAbort = () => {
+                try {
+                  child.kill('SIGTERM');
+                } catch {
+                  // ignore
+                }
+                finishErr(new Error('Command cancelled by user.'));
+              };
+              if (ctx.abortSignal?.aborted) {
+                onAbort();
+                return;
+              }
+              ctx.abortSignal?.addEventListener('abort', onAbort, { once: true });
+
+              const timer = setTimeout(() => {
+                timedOut = true;
+                try {
+                  child.kill('SIGTERM');
+                } catch {
+                  // ignore
+                }
+                setTimeout(() => {
+                  try {
+                    child.kill('SIGKILL');
+                  } catch {
+                    // ignore
+                  }
+                }, 1500).unref();
+              }, timeoutMs);
+
+              const handleData = (buf: Buffer) => {
+                const text = buf.toString('utf8');
+                lastChunkAt = Date.now();
+                if (segOut.length < 512 * 1024) {
+                  segOut += text;
+                }
+                combinedLiveOutput = (combinedLiveOutput + text).slice(-16000);
+                emitCmdProgress('running');
+              };
+
+              child.stdout?.on('data', handleData);
+              child.stderr?.on('data', handleData);
+              child.on('error', (err) => finishErr(err));
+              child.on('close', (code) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                ctx.abortSignal?.removeEventListener('abort', onAbort);
+                if (timedOut) {
+                  const err = new Error(
+                    `Command timed out after ${Math.round(timeoutMs / 1000)}s.`
+                  ) as Error & { stdout?: string; code?: number };
+                  err.stdout = segOut;
+                  err.code = 124;
+                  reject(err);
+                  return;
+                }
+                if (code === 0) {
+                  resolve({ code: 0, output: segOut.trim() });
+                } else {
+                  const err = new Error(
+                    `Command exited with code ${code ?? 'unknown'}.`
+                  ) as Error & { stdout?: string; code?: number };
+                  err.stdout = segOut;
+                  err.code = code ?? 1;
+                  reject(err);
+                }
+              });
+            });
+
           try {
             const outputChunks: string[] = [];
             for (const seg of segments) {
-              const { stdout, stderr } = await execFileAsync(seg.binary, seg.args, {
-                cwd: activeRoot,
-                timeout: 30000,
-                maxBuffer: 1024 * 1024,
-                env: execEnv,
-              });
-              const segCombined = [stdout, stderr].filter(Boolean).join('\n').trim();
-              if (segCombined) {
-                outputChunks.push(segCombined);
+              const { output: segOut } = await runSegmentStreaming(seg);
+              if (segOut) {
+                outputChunks.push(segOut);
               }
             }
+            clearInterval(heartbeat);
             const combined = redactSecrets(outputChunks.join('\n').trim()).slice(0, 8000);
+            emitCmdProgress('completed', 0, true);
             ctx.onVerificationRecord?.({
               command,
               passed: true,
@@ -1253,10 +1545,12 @@ export class ToolEngine {
               durationMs: Date.now() - start,
             };
           } catch (execErr) {
+            clearInterval(heartbeat);
             const errObj = execErr as { stdout?: string; stderr?: string; message?: string; code?: number };
             const combined = redactSecrets(
               [errObj.stdout, errObj.stderr, errObj.message].filter(Boolean).join('\n').trim()
             ).slice(0, 8000);
+            emitCmdProgress('failed', typeof errObj.code === 'number' ? errObj.code : 1, true);
             ctx.onVerificationRecord?.({
               command,
               passed: false,
@@ -1802,6 +2096,134 @@ export class ToolEngine {
             output: res.fencedOutput,
             durationMs: Date.now() - start,
           };
+        }
+
+        case 'open_browser_preview': {
+          const command = typeof args.command === 'string' ? args.command.trim() : '';
+          const cwd = typeof args.cwd === 'string' ? args.cwd.trim() : '';
+          const staticPath = typeof args.staticPath === 'string' ? args.staticPath.trim() : '';
+          const rawUrl = typeof args.url === 'string' ? args.url.trim() : '';
+          const preferredPort = typeof args.port === 'number' ? args.port : undefined;
+          const waitPath = typeof args.waitPath === 'string' && args.waitPath.trim() ? args.waitPath.trim() : '/';
+          const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : ctx.project.name;
+
+          this.emitActivity(ctx, actId, title || 'browser-preview', 'testing', 'in_progress', {
+            summary: command ? `Starting ${command}` : rawUrl || staticPath || 'Opening browser preview',
+          });
+
+          try {
+            let previewEvent: BrowserPreviewEvent;
+
+            if (command) {
+              previewEvent = await previewServerManager.startCommandPreview({
+                sessionId: ctx.sessionId,
+                workspaceRoot: activeRoot,
+                command,
+                cwd: cwd || undefined,
+                port: preferredPort,
+                waitPath,
+                title,
+                envVars: ctx.project.settings?.envVars,
+                autoApproveSafeCommands: ctx.project.autoApproveSafeCommands,
+              });
+            } else if (staticPath) {
+              previewEvent = await previewServerManager.startStaticPreview({
+                sessionId: ctx.sessionId,
+                workspaceRoot: activeRoot,
+                relativeDirOrFile: staticPath,
+                title,
+                port: preferredPort,
+              });
+            } else if (rawUrl) {
+              // Convert http://localhost:<port>/... to same-origin loopback proxy URL so it renders inside HTTPS iframe
+              let resolvedUrl = rawUrl;
+              let displayUrl = rawUrl;
+              let port: number | null = null;
+              if (rawUrl.startsWith('/')) {
+                resolvedUrl = rawUrl;
+                displayUrl = rawUrl;
+              } else {
+                const parsed = new URL(rawUrl);
+                if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                  throw new Error('Browser preview only supports http://, https://, or relative URLs.');
+                }
+                const host = parsed.hostname.toLowerCase();
+                if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]') {
+                  const validPort = validatePreviewPort(parsed.port || '80');
+                  if (!validPort) {
+                    throw new Error(`Invalid local preview port "${parsed.port}". Use an unprivileged port between 1024 and 65535 (excluding 3000).`);
+                  }
+                  port = validPort;
+                  const subPath = `${parsed.pathname || '/'}${parsed.search || ''}`;
+                  resolvedUrl = buildPreviewProxyUrl(validPort, subPath);
+                  displayUrl = `http://localhost:${validPort}${subPath}`;
+                }
+              }
+              previewEvent = {
+                sessionId: ctx.sessionId,
+                port,
+                url: resolvedUrl,
+                displayUrl,
+                title,
+                status: 'running',
+                logs: [`Opened ${displayUrl} in ShreyX Browser`],
+                startedAt: new Date().toISOString(),
+              };
+            } else {
+              // Auto-detect static index.html or dist/index.html if no command/url was specified
+              const autoStaticCandidates = ['dist', 'build', 'public', '.'];
+              const matched = autoStaticCandidates.find((dir) => {
+                const candidate = path.join(activeRoot, dir, 'index.html');
+                return fs.existsSync(candidate);
+              });
+              if (!matched) {
+                throw new Error(
+                  'Provide a "command" (e.g. "npm run dev -- --host 127.0.0.1 --port 4173"), "staticPath" (e.g. "dist"), or "url" to open in the built-in Browser.'
+                );
+              }
+              previewEvent = await previewServerManager.startStaticPreview({
+                sessionId: ctx.sessionId,
+                workspaceRoot: activeRoot,
+                relativeDirOrFile: matched,
+                title,
+                port: preferredPort,
+              });
+            }
+
+            ctx.onBrowserPreview?.(previewEvent);
+            this.emitActivity(ctx, actId, previewEvent.displayUrl, 'testing', 'completed', {
+              durationMs: Date.now() - start,
+              summary: `Live in Browser (${previewEvent.displayUrl})`,
+            });
+
+            return {
+              ok: true,
+              output: JSON.stringify(
+                {
+                  status: previewEvent.status,
+                  title: previewEvent.title,
+                  displayUrl: previewEvent.displayUrl,
+                  previewProxyUrl: previewEvent.url,
+                  port: previewEvent.port,
+                  note: 'The built-in ShreyX Browser pane has automatically opened and navigated to this live preview.',
+                },
+                null,
+                2
+              ),
+              durationMs: Date.now() - start,
+            };
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Failed to start browser preview.';
+            this.emitActivity(ctx, actId, title || 'browser-preview', 'testing', 'failed', {
+              durationMs: Date.now() - start,
+              summary: msg.slice(0, 120),
+            });
+            return {
+              ok: false,
+              output: msg,
+              durationMs: Date.now() - start,
+            };
+          }
         }
 
         default:

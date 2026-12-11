@@ -1,8 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  collectTurnArtifactIds,
   computeEditDiffStats,
   describeAntigravityStep,
+  extractArtifactIdFromMessage,
   formatAgentError,
   formatDurationSeconds,
   groupMessagesIntoTurns,
@@ -112,5 +114,57 @@ describe('Antigravity Response Timeline & Markdown Utilities', () => {
     assert.equal(turns.length, 1);
     assert.equal(turns[0].userMessage?.id, 'm1');
     assert.equal(turns[0].items.length, 2);
+  });
+
+  it('collects unique generated artifact IDs per chat turn so they render at the bottom of that turn', () => {
+    const base: Omit<SessionMessage, 'id' | 'role' | 'content'> = {
+      sessionId: 's1',
+      agentRole: 'orchestrator',
+      phase: 'plan',
+      createdAt: new Date().toISOString(),
+    };
+    const msgs: SessionMessage[] = [
+      { ...base, id: 'u1', role: 'user', content: 'Create CampusOS plan' },
+      {
+        ...base,
+        id: 't1',
+        role: 'tool',
+        content: 'create_artifact (ok)',
+        toolName: 'create_artifact',
+        toolResult: JSON.stringify({ artifactId: 'art_1', title: 'CampusOS Plan' }),
+        toolSuccess: true,
+      },
+      {
+        ...base,
+        id: 't2',
+        role: 'tool',
+        content: 'update_artifact (ok)',
+        toolName: 'update_artifact',
+        toolArgs: { artifactId: 'art_1' },
+        toolResult: JSON.stringify({ artifactId: 'art_1' }),
+        toolSuccess: true,
+      },
+      {
+        ...base,
+        id: 'a1',
+        role: 'assistant',
+        content: 'Created the CampusOS implementation plan for your review.',
+      },
+      { ...base, id: 'u2', role: 'user', content: 'Now explain phase 1' },
+      {
+        ...base,
+        id: 'a2',
+        role: 'assistant',
+        content: 'Phase 1 sets up the core FastAPI and PostgreSQL scaffolding.',
+      },
+    ];
+
+    assert.equal(extractArtifactIdFromMessage(msgs[1]), 'art_1');
+    assert.equal(extractArtifactIdFromMessage(msgs[3]), null);
+
+    const turns = groupMessagesIntoTurns(msgs);
+    assert.equal(turns.length, 2);
+    assert.deepEqual(collectTurnArtifactIds(turns[0]), ['art_1']);
+    assert.deepEqual(collectTurnArtifactIds(turns[1]), []);
   });
 });

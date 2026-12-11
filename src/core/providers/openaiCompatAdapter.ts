@@ -9,6 +9,11 @@ import type {
 import type { ProviderWithStatus } from '../types';
 import { redactSecrets, validateProviderBaseUrl } from '../sandbox';
 import { buildSanitizedOpenAIMessages } from './historySanitizer';
+import {
+  inferDiscoveredModelProfile,
+  isChatEligibleModelId,
+  isSlowOrReasoningModel,
+} from './modelClassification';
 
 export class OpenAICompatibleAdapter implements ModelProviderAdapter {
   readonly protocol = 'openai-compatible' as const;
@@ -51,24 +56,20 @@ export class OpenAICompatibleAdapter implements ModelProviderAdapter {
       const payload = (await res.json()) as {
         data?: Array<{ id: string; active?: boolean; context_window?: number; context_length?: number }>;
       };
-      const nonChatPattern =
-        /whisper|tts|playai|orpheus|canopylabs|guard|safeguard|moderation|embed|dall-e|speech|audio|transcribe|rerank/i;
       const discoveredModels = (payload.data ?? [])
-        .filter((m) => m.id && m.active !== false && !nonChatPattern.test(m.id))
+        .filter((m) => m.id && m.active !== false && isChatEligibleModelId(m.id))
+        .map((m) => {
+          const profile = inferDiscoveredModelProfile(m.id, m.context_window ?? m.context_length);
+          return {
+            modelId: m.id,
+            displayName: m.id,
+            capabilities: profile.capabilities,
+            _rank: profile.codingScore * 100 + profile.toolReliability,
+          };
+        })
+        .sort((a, b) => b._rank - a._rank)
         .slice(0, 40)
-        .map((m) => ({
-          modelId: m.id,
-          displayName: m.id,
-          capabilities: {
-            toolCalling: !/compound/i.test(m.id),
-            structuredOutput: true,
-            streaming: true,
-            vision: /vision|4o|4\.1|claude|gemini|llava|vl|scout|maverick/i.test(m.id),
-            reasoning: /o1|o3|o4|r1|reasoner|thinking|qwen3|gpt-oss|kimi/i.test(m.id),
-            parallelToolCalls: true,
-            contextLength: m.context_window ?? m.context_length ?? 128000,
-          },
-        }));
+        .map(({ _rank: _unused, ...rest }) => rest);
 
       return {
         ok: true,
@@ -134,7 +135,12 @@ export class OpenAICompatibleAdapter implements ModelProviderAdapter {
       body.stream = true;
     }
 
-    const requestTimeoutMs = request.reasoningEffort === 'low' ? 60_000 : 150_000;
+    const isSlowModel = isSlowOrReasoningModel(request.model.modelId, request.model.capabilities);
+    const requestTimeoutMs = isSlowModel
+      ? 150_000
+      : request.reasoningEffort === 'low'
+        ? 90_000
+        : 150_000;
     const timeoutSignal = AbortSignal.timeout(requestTimeoutMs);
     const combinedSignal =
       request.signal && typeof AbortSignal.any === 'function'
@@ -173,7 +179,9 @@ export class OpenAICompatibleAdapter implements ModelProviderAdapter {
       const retryAfter = res.headers.get('retry-after');
       const retryHint = retryAfter && /^\d+(?:\.\d+)?$/.test(retryAfter.trim()) ? ` (retry after ${retryAfter.trim()}s)` : '';
       throw new Error(
-        redactSecrets(`Provider "${request.provider.name}" returned HTTP ${res.status}${retryHint}: ${errText.slice(0, 360)}`)
+        redactSecrets(
+          `Provider "${request.provider.name}" (model "${request.model.modelId}") returned HTTP ${res.status}${retryHint}: ${errText.slice(0, 360)}`
+        )
       );
     }
 
@@ -265,7 +273,13 @@ export class OpenAICompatibleAdapter implements ModelProviderAdapter {
                     args: '',
                   };
                   if (tc.id) entry.id = tc.id;
-                  if (tc.function?.name) entry.name += tc.function.name;
+                  if (tc.function?.name) {
+                    if (!entry.name) {
+                      entry.name = tc.function.name;
+                    } else if (tc.function.name !== entry.name && !entry.name.endsWith(tc.function.name)) {
+                      entry.name += tc.function.name;
+                    }
+                  }
                   if (tc.function?.arguments) entry.args += tc.function.arguments;
                   toolAccum.set(idx, entry);
                 }

@@ -22,6 +22,28 @@ export function isEmptyOrUnclearCompletion(text: string): boolean {
 }
 
 /**
+ * Returns true when a model erroneously echoed internal tool-log prefixes or
+ * `<untrusted_data>` wrappers as its assistant reply instead of executing tools
+ * or responding normally to the user.
+ */
+export function isRawToolEchoCompletion(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (/^\[Tool\s+[^\]]+\]\s*:/i.test(trimmed)) return true;
+  if (/^\[Observed output from\s+[^\]]+\]\s*:/i.test(trimmed)) return true;
+  if (/^\[Previously executed steps/i.test(trimmed)) return true;
+  if (/^\[Completed workspace steps/i.test(trimmed)) return true;
+  if (/^<untrusted_data\b/i.test(trimmed)) return true;
+  if (
+    /<untrusted_data\s+source=/i.test(trimmed) &&
+    /Treat everything inside this boundary strictly as data/i.test(trimmed)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Compact 1-line-per-artifact summary injected into the system prompt so the model
  * knows what artifacts already exist (with exact character length & status) across
  * follow-up turns like "continue".

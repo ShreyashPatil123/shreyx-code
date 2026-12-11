@@ -297,4 +297,142 @@ describe('Phase 5 — Live Agent Streaming, Grounded Progress & Truthful File Ac
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('pushes freshly written and edited file content on live file_activity events while keeping snapshot compact', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shreyx-live-ed-'));
+    const db = new ShreyXDatabase(':memory:');
+    try {
+      const vault = new CredentialVault({ memoryOnly: true });
+      const registry = new ProviderRegistry(db, vault);
+      const tools = new ToolEngine();
+
+      const provider = db.createProvider({
+        name: 'Local Test',
+        vendor: 'Ollama',
+        protocol: 'ollama',
+        locality: 'local',
+        baseUrl: 'http://127.0.0.1:11434',
+        apiKeyEnvVar: null,
+        enabled: true,
+      });
+      db.upsertModel({
+        id: 'mdl_live_ed',
+        providerId: provider.id,
+        modelId: 'live-editor-coder',
+        displayName: 'Live Editor Coder',
+        capabilities: {
+          toolCalling: true,
+          structuredOutput: true,
+          streaming: true,
+          vision: false,
+          reasoning: true,
+          parallelToolCalls: false,
+          contextLength: 32768,
+        },
+        codingScore: 90,
+        toolReliability: 95,
+        isManual: true,
+        enabled: true,
+      });
+
+      const project = db.createProject({ name: 'LiveEdProj', rootPath: tmpDir });
+      const session = db.createSession({
+        projectId: project.id,
+        title: 'Live Editor Sync',
+        routingMode: 'local-only',
+      });
+
+      let step = 0;
+      const agent = new AgentCore(db, registry, tools, async () => {
+        step++;
+        if (step === 1) {
+          return {
+            text: '',
+            toolCalls: [
+              {
+                id: 'tc_write',
+                name: 'write_file',
+                arguments: { path: 'backend/models/user.py', content: 'class User:\n    id: int\n' },
+              },
+            ],
+            inputTokens: 100,
+            outputTokens: 30,
+            latencyMs: 10,
+            finishReason: 'tool_calls',
+            streamed: false,
+          };
+        }
+        if (step === 2) {
+          return {
+            text: '',
+            toolCalls: [
+              {
+                id: 'tc_edit',
+                name: 'edit_file',
+                arguments: {
+                  path: 'backend/models/user.py',
+                  oldText: '    id: int\n',
+                  newText: '    id: int\n    email: str\n',
+                },
+              },
+            ],
+            inputTokens: 120,
+            outputTokens: 30,
+            latencyMs: 10,
+            finishReason: 'tool_calls',
+            streamed: false,
+          };
+        }
+        return {
+          text: 'Created and updated backend/models/user.py.',
+          toolCalls: [],
+          inputTokens: 140,
+          outputTokens: 15,
+          latencyMs: 10,
+          finishReason: 'stop',
+          streamed: true,
+        };
+      });
+
+      const fileEvents: LiveFileActivityEvent[] = [];
+      let snapshotActivitiesDuringWrite: LiveFileActivityEvent[] = [];
+      agent.on('agent_event', (ev: AgentEvent) => {
+        if (ev.type === 'file_activity') {
+          const payload = ev.payload as LiveFileActivityEvent;
+          fileEvents.push(payload);
+          if (payload.status === 'completed' && payload.operation === 'creating') {
+            snapshotActivitiesDuringWrite = agent.getLiveSnapshot(session.id).fileActivities;
+          }
+        }
+      });
+
+      await agent.runTurn(session.id, 'Create backend/models/user.py and add email field', {
+        mode: 'autonomous',
+      });
+
+      const createCompleted = fileEvents.find(
+        (e) => e.operation === 'creating' && e.status === 'completed' && e.relativePath === 'backend/models/user.py'
+      );
+      assert.ok(createCompleted, 'expected completed creating file_activity');
+      assert.equal(createCompleted?.diffAvailable, true);
+      assert.equal(createCompleted?.content, 'class User:\n    id: int\n');
+
+      const editCompleted = fileEvents.find(
+        (e) => e.operation === 'editing' && e.status === 'completed' && e.relativePath === 'backend/models/user.py'
+      );
+      assert.ok(editCompleted, 'expected completed editing file_activity');
+      assert.equal(editCompleted?.diffAvailable, true);
+      assert.equal(editCompleted?.content, 'class User:\n    id: int\n    email: str\n');
+
+      assert.ok(snapshotActivitiesDuringWrite.length > 0);
+      assert.equal(
+        snapshotActivitiesDuringWrite.every((a) => a.content === undefined),
+        true,
+        'in-memory live snapshot must stay compact without retaining raw file contents'
+      );
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

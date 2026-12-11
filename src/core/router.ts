@@ -7,6 +7,7 @@ import type {
   RoutingPolicy,
 } from './types';
 import { isFreeOnlyEligibleClassification } from './freeFinder/classifier';
+import { getIneligibleChatModelReason, isChatEligibleModelId } from './providers/modelClassification';
 
 export interface RouteRequest {
   role: AgentRole;
@@ -96,6 +97,7 @@ export function selectModelForTask(
 
     for (const model of provider.models) {
       if (!model.enabled) continue;
+      if (!isChatEligibleModelId(model.modelId)) continue;
       if (req.excludeModelIds?.has(model.id)) continue;
       if (req.requireToolCalling && !model.capabilities.toolCalling) continue;
       if (req.minContextTokens && model.capabilities.contextLength < req.minContextTokens) continue;
@@ -147,6 +149,18 @@ export function selectModelForTask(
       throw new Error(
         `Requested model override "${manualId}" is blocked by Free Only policy (not verified recurring-free/free-quota/free-model/local or currently exhausted). Refusing to fall back to paid inference.`
       );
+    }
+    // Check if the user explicitly picked a non-chat/specialized endpoint (e.g. PII extraction NIM)
+    const rawRequested = enabledProviders
+      .flatMap((p) => p.models)
+      .find((m) => m.id === manualId);
+    if (rawRequested) {
+      const ineligibleReason = getIneligibleChatModelReason(rawRequested.modelId);
+      if (ineligibleReason && effectiveMode === 'manual') {
+        throw new Error(
+          `Model "${rawRequested.displayName}" cannot be used for chat or coding because it is a ${ineligibleReason}. Select a chat/coding model instead.`
+        );
+      }
     }
   }
 

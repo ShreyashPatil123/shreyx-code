@@ -1,4 +1,5 @@
 import { STRICT_FREE_ONLY_CLASSIFICATIONS } from './freeFinder/types';
+import { isChatEligibleModelId } from './providers/modelClassification';
 import type { ModelDefinition, ProviderWithStatus, RoutingMode } from './types';
 
 export type CompletionErrorKind =
@@ -11,6 +12,7 @@ export type CompletionErrorKind =
   | 'payload_too_large'
   | 'tool_call_malformed'
   | 'history_protocol_mismatch'
+  | 'model_incompatible'
   | 'auth'
   | 'invalid_request'
   | 'unknown';
@@ -158,26 +160,32 @@ export function classifyCompletionError(err: unknown, userAborted: boolean): Cla
   // Rate limit / quota (429 / RESOURCE_EXHAUSTED)
   if (/\b429\b|rate[_\s-]*limit|too many requests|quota|exhausted|RESOURCE_EXHAUSTED/i.test(rawMsg)) {
     const retryAfterMs = parseRetryAfterMs(rawMsg);
-    const isPerMinuteBucket =
-      /\b(TPM|ITPM|OTPM|RPM)\b|tokens per minute|requests per minute|per minute/i.test(rawMsg) ||
-      (retryAfterMs !== null && retryAfterMs <= 120_000 && !/\b(TPD|RPD)\b|per day|daily|billing|credit/i.test(rawMsg));
+    const isExplicitBillingOrDailyQuota =
+      /\b(TPD|RPD)\b|per day|daily limit|daily quota|insufficient_quota|out of credits|credit balance|check your plan and billing|billing details/i.test(
+        rawMsg
+      );
+    const isShortRetryableWindow = retryAfterMs !== null && retryAfterMs <= 120_000;
 
-    if (isPerMinuteBucket) {
+    // Generic 429 "Too Many Requests" / burst RPM / TPM limits (e.g. NVIDIA NIM, Groq, OpenRouter)
+    // OR quota errors with a short retryAfter window are transient per-model rate limits —
+    // NEVER lock out the whole provider for 15 minutes over a burst 429!
+    if (!isExplicitBillingOrDailyQuota || isShortRetryableWindow) {
       return {
         kind: 'rate_limit_tpm',
         message: rawMsg,
         retryableWithFailover: true,
-        retryAfterMs: retryAfterMs !== null ? Math.min(90_000, Math.max(1_500, retryAfterMs)) : 30_000,
+        retryAfterMs: retryAfterMs !== null ? Math.min(60_000, Math.max(2_000, retryAfterMs)) : 8_000,
         cooldownWholeProvider: false,
-        shouldCompactHistory: true,
+        shouldCompactHistory: /\b(TPM|ITPM|OTPM)\b|tokens per minute/i.test(rawMsg),
       };
     }
 
+    // True billing/daily quota exhaustion -> short 2-minute circuit breaker (auto-probed if all providers cool down)
     return {
       kind: 'quota_daily',
       message: rawMsg,
       retryableWithFailover: true,
-      retryAfterMs: retryAfterMs ?? 15 * 60 * 1000,
+      retryAfterMs: Math.min(2 * 60 * 1000, retryAfterMs ?? 2 * 60 * 1000),
       cooldownWholeProvider: true,
     };
   }
@@ -214,6 +222,44 @@ export function classifyCompletionError(err: unknown, userAborted: boolean): Cla
     };
   }
 
+  // Non-chat, extraction, decommissioned, missing, or tool-incompatible model endpoints (e.g. NVIDIA NIM HTTP 422 on gliner2-pii, HTTP 404, unsupported tools/chat)
+  if (
+    /invalid extraction request|check model,\s*messages,\s*labels|not a chat model|does not support chat|does not support tool|does not support function|tools? (?:are|is) not supported|model_decommissioned|model_not_found|model\s+['"`]?[^\s'"]+['"`]?\s+(?:not found|does not exist)|unsupported model|\b404\b/i.test(
+      rawMsg
+    )
+  ) {
+    return {
+      kind: 'model_incompatible',
+      message: rawMsg,
+      retryableWithFailover: true,
+      retryAfterMs: 30 * 60 * 1000,
+      cooldownWholeProvider: false,
+    };
+  }
+
+  // HTTP 422 Unprocessable Entity (e.g. NVIDIA NIM / vLLM validation or content-safety rejection)
+  if (/\b422\b|unprocessable entity|unprocessable content/i.test(rawMsg)) {
+    const isContentSafety = /content safety|safety screening|safety filter|policy violation/i.test(rawMsg);
+    if (isContentSafety) {
+      return {
+        kind: 'model_incompatible',
+        message: rawMsg,
+        retryableWithFailover: true,
+        retryAfterMs: 60_000,
+        cooldownWholeProvider: false,
+      };
+    }
+    const isMessageSchemaIssue = /\b(messages?|role|content|tool_calls?|tool_call_id|parameters?)\b/i.test(rawMsg);
+    return {
+      kind: isMessageSchemaIssue ? 'history_protocol_mismatch' : 'model_incompatible',
+      message: rawMsg,
+      retryableWithFailover: true,
+      retryAfterMs: isMessageSchemaIssue ? null : 10 * 60 * 1000,
+      cooldownWholeProvider: false,
+      shouldFlattenHistory: isMessageSchemaIssue,
+    };
+  }
+
   // Authentication / permission errors
   if (/\b(401|403)\b|invalid api key|unauthorized|permission_denied|API_KEY_INVALID/i.test(rawMsg)) {
     return {
@@ -225,21 +271,23 @@ export function classifyCompletionError(err: unknown, userAborted: boolean): Cla
     };
   }
 
-  if (/\b400\b|INVALID_ARGUMENT|invalid_request_error|model_decommissioned|model_not_found|\b404\b/i.test(rawMsg)) {
+  if (/\b400\b|INVALID_ARGUMENT|invalid_request_error/i.test(rawMsg)) {
+    const looksIncompatible = /not supported|does not exist|unsupported|not available|chat completion/i.test(rawMsg);
     return {
-      kind: 'invalid_request',
+      kind: looksIncompatible ? 'model_incompatible' : 'invalid_request',
       message: rawMsg,
-      retryableWithFailover: /model_decommissioned|model_not_found|does not exist|\b404\b|not supported/i.test(rawMsg),
-      retryAfterMs: null,
+      retryableWithFailover: looksIncompatible,
+      retryAfterMs: looksIncompatible ? 10 * 60 * 1000 : null,
       cooldownWholeProvider: false,
+      shouldFlattenHistory: !looksIncompatible && /\b(messages?|role|content|tool_calls?)\b/i.test(rawMsg),
     };
   }
 
   return {
     kind: 'unknown',
     message: rawMsg,
-    retryableWithFailover: false,
-    retryAfterMs: null,
+    retryableWithFailover: true,
+    retryAfterMs: 2_000,
     cooldownWholeProvider: false,
   };
 }
@@ -293,6 +341,7 @@ export function selectNextFailoverCandidate(params: {
 
   const isEligibleModel = (p: ProviderWithStatus, m: ModelDefinition): boolean => {
     if (!m.enabled) return false;
+    if (!isChatEligibleModelId(m.modelId)) return false;
     if (triedModelIds.has(m.id)) return false;
     if (cooldownModelIds.has(m.id)) return false;
     if (requireToolCalling && !m.capabilities.toolCalling) return false;
@@ -325,12 +374,20 @@ export function selectNextFailoverCandidate(params: {
 
   const rank = (list: FailoverCandidate[]) =>
     list.sort((a, b) => {
-      // Prefer healthy providers, larger context length on payload-size fallback, and stronger coding score
+      // Prefer healthy providers, stronger coding & tool reliability scores, reasoning capability, and larger context
       const healthA = a.provider.lastStatus === 'healthy' ? 10 : a.provider.lastStatus === 'error' ? -10 : 0;
       const healthB = b.provider.lastStatus === 'healthy' ? 10 : b.provider.lastStatus === 'error' ? -10 : 0;
       const ctxBonusA = preferDifferentProvider ? Math.min(20, (a.model.capabilities.contextLength ?? 0) / 50000) : 0;
       const ctxBonusB = preferDifferentProvider ? Math.min(20, (b.model.capabilities.contextLength ?? 0) / 50000) : 0;
-      return (b.model.codingScore ?? 0) + healthB + ctxBonusB - ((a.model.codingScore ?? 0) + healthA + ctxBonusA);
+      const toolBonusA = (a.model.toolReliability ?? 0) * 0.25 + (a.model.capabilities.reasoning ? 2 : 0);
+      const toolBonusB = (b.model.toolReliability ?? 0) * 0.25 + (b.model.capabilities.reasoning ? 2 : 0);
+      return (
+        (b.model.codingScore ?? 0) +
+        toolBonusB +
+        healthB +
+        ctxBonusB -
+        ((a.model.codingScore ?? 0) + toolBonusA + healthA + ctxBonusA)
+      );
     });
 
   rank(sameProviderList);
@@ -384,6 +441,7 @@ export function findSoonestCooldownCandidate(params: {
 
     for (const m of p.models) {
       if (!m.enabled) continue;
+      if (!isChatEligibleModelId(m.modelId)) continue;
       if (requireToolCalling && !m.capabilities.toolCalling) continue;
       if (freeOnlyActive && p.locality === 'cloud') {
         const hasZeroCost =

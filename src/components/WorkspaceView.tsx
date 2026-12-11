@@ -25,36 +25,44 @@ import {
   Trash2,
   X,
   FolderGit2,
+  FolderOpen,
+  FolderPlus,
+  Sparkles,
 } from 'lucide-react';
-import type {
-  AgentRole,
-  ApprovalRequest,
-  ApprovalScopeMode,
-  ArtifactRecord,
-  ArtifactReviewAction,
-  ExecutionEnvironment,
-  QuestionAnswerItem,
-  ReasoningEffort,
-  SessionMessage,
-  SessionRecord,
-  SubagentRun,
-  UserQuestionRequest,
+import {
+  isNoProjectId,
+  type AgentRole,
+  type ApprovalRequest,
+  type ApprovalScopeMode,
+  type ArtifactRecord,
+  type ArtifactReviewAction,
+  type ExecutionEnvironment,
+  type QuestionAnswerItem,
+  type ReasoningEffort,
+  type SessionMessage,
+  type SessionRecord,
+  type SubagentRun,
+  type UserQuestionRequest,
 } from '../core/types';
 import { api, type EnrichedProjectClient, type WorkspaceFileEntry, type WorkspaceGitResponse } from '../api/client';
-import type {
-  LiveFileActivityEvent,
-  LiveProgressItem,
-  LiveSessionSnapshot,
+import {
+  ecosystemApi,
+  type BrowserPreviewEvent,
+  type LiveCommandProgressEvent,
+  type LiveFileActivityEvent,
+  type LiveProgressItem,
+  type LiveSessionSnapshot,
 } from '../api/ecosystemClient';
 import { ActivityStream, type ConversationDensity } from './ActivityStream';
 import { ArtifactPreviewPane } from './ArtifactPreviewPane';
 import { TaskComposer, type ComposerModelOption } from './TaskComposer';
 import { CodeReviewPane } from './CodeReviewPane';
-import { EditorPane } from './EditorPane';
+import { EditorPane, type LiveEditorFileUpdate } from './EditorPane';
 import { TerminalPane, type TerminalEntry } from './TerminalPane';
 import { BrowserPreviewPane } from './BrowserPreviewPane';
 import { MultiAgentPane } from './MultiAgentPane';
 import { ProjectIcon } from './ProjectIcon';
+import { ProjectProgressBar } from './ProjectProgressBar';
 import { WorkspaceApprovalBar } from './WorkspaceApprovalBar';
 import { WorkspaceQuestionDock } from './WorkspaceQuestionDock';
 import { ActionMenu, Button, SegmentedTabs } from './ui/Controls';
@@ -68,7 +76,10 @@ interface WorkspaceViewProps {
   project: EnrichedProjectClient;
   projects?: EnrichedProjectClient[];
   onSelectProject?: (projectId: string) => void;
-  onCreateProject?: () => void;
+  onAttachProjectToSession?: (projectId: string) => void;
+  onCreateProject?: (tab?: 'new_folder' | 'existing_folder' | 'clone_github') => void;
+  onCreateFolderForSession?: (tab?: 'new_folder' | 'existing_folder' | 'clone_github') => void;
+  onProjectSwitched?: (info: { projectId: string; projectName: string; rootPath: string }) => void;
   onOpenProjectSettings?: (project: EnrichedProjectClient) => void;
   onOpenProjectsPage?: () => void;
   session: SessionRecord;
@@ -103,6 +114,7 @@ interface WorkspaceViewProps {
   submitting: boolean;
   onSubmitPrompt: (e: React.FormEvent) => void;
   onQuickPrompt: (promptText: string) => void;
+  onRetryContinue?: (promptText: string) => void;
   onPauseRun: () => void;
   onResumeRun: () => void;
   onCancelRun: () => void;
@@ -129,6 +141,7 @@ interface WorkspaceViewProps {
   onSpawnSubagent: (role: AgentRole, task: string) => Promise<void>;
   onCancelSubagent: (id: string) => Promise<void>;
   onNavigateDir: (dir: string) => void;
+  onRefreshWorkspaceFiles?: () => void;
   onRefreshGit: () => void;
   onCreateCheckpoint: () => void;
   onRollbackFile: (relPath: string) => void;
@@ -164,7 +177,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   project,
   projects = [],
   onSelectProject,
+  onAttachProjectToSession,
   onCreateProject,
+  onCreateFolderForSession,
+  onProjectSwitched,
   onOpenProjectSettings,
   onOpenProjectsPage,
   session,
@@ -199,6 +215,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   submitting,
   onSubmitPrompt,
   onQuickPrompt,
+  onRetryContinue,
   onPauseRun,
   onResumeRun,
   onCancelRun,
@@ -209,6 +226,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onSpawnSubagent,
   onCancelSubagent,
   onNavigateDir,
+  onRefreshWorkspaceFiles,
   onRefreshGit,
   onCreateCheckpoint,
   onRollbackFile,
@@ -305,12 +323,35 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
   const onChangeRightPaneRef = useRef(onChangeRightPane);
   onChangeRightPaneRef.current = onChangeRightPane;
+  const activeRightPaneRef = useRef(activeRightPane);
+  activeRightPaneRef.current = activeRightPane;
+  const onChangeEditorFileRef = useRef(onChangeEditorFile);
+  onChangeEditorFileRef.current = onChangeEditorFile;
+  const onRefreshWorkspaceFilesRef = useRef(onRefreshWorkspaceFiles);
+  onRefreshWorkspaceFilesRef.current = onRefreshWorkspaceFiles;
+  const onRefreshGitRef = useRef(onRefreshGit);
+  onRefreshGitRef.current = onRefreshGit;
+
+  // Real-time Editor sync state: follows agent writes/edits live as they happen
+  const [liveFollowEditor, setLiveFollowEditor] = useState(true);
+  const liveFollowEditorRef = useRef(liveFollowEditor);
+  liveFollowEditorRef.current = liveFollowEditor;
+  const editorDirtyRef = useRef(false);
+  const [liveFileUpdate, setLiveFileUpdate] = useState<LiveEditorFileUpdate | null>(null);
+  const liveFileRevRef = useRef(0);
 
   // Phase 5 Live Agent Experience state fed by SSE `/api/sessions/:id/stream`
   const [liveProgress, setLiveProgress] = useState<LiveProgressItem[]>(liveSnapshot?.progress ?? []);
   const [liveFileActivities, setLiveFileActivities] = useState<LiveFileActivityEvent[]>(
     liveSnapshot?.fileActivities ?? []
   );
+  const [activeCommand, setActiveCommand] = useState<LiveCommandProgressEvent | null>(
+    liveSnapshot?.activeCommand ?? null
+  );
+  const [browserPreview, setBrowserPreview] = useState<BrowserPreviewEvent | null>(
+    liveSnapshot?.browserPreview ?? null
+  );
+  const commandClearTimerRef = useRef<number | null>(null);
   const [streamingAnswer, setStreamingAnswer] = useState<LiveSessionSnapshot['streamingAnswer']>(
     liveSnapshot?.streamingAnswer ?? {
       active: false,
@@ -335,11 +376,17 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const draggingRef = useRef<'right' | 'bottom' | null>(null);
   const onSessionRefreshRef = useRef(onSessionRefresh);
   onSessionRefreshRef.current = onSessionRefresh;
+  const onProjectSwitchedRef = useRef(onProjectSwitched);
+  onProjectSwitchedRef.current = onProjectSwitched;
+  const isNoProject = isNoProjectId(project.id);
 
   // Hydrate initial live snapshot when switching sessions
   useEffect(() => {
+    setLiveFileUpdate(null);
     setLiveProgress(liveSnapshot?.progress ?? []);
     setLiveFileActivities(liveSnapshot?.fileActivities ?? []);
+    setActiveCommand(liveSnapshot?.activeCommand ?? null);
+    setBrowserPreview(liveSnapshot?.browserPreview ?? null);
     setStreamingAnswer(
       liveSnapshot?.streamingAnswer ?? {
         active: false,
@@ -358,6 +405,25 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         modelUsed: null,
       }
     );
+    // Also check if a managed preview server is already running for this session
+    let cancelled = false;
+    ecosystemApi
+      .getSessionPreview(session.id)
+      .then((res) => {
+        if (!cancelled && res.preview) {
+          setBrowserPreview(res.preview);
+        }
+      })
+      .catch(() => {
+        // non-fatal
+      });
+    return () => {
+      cancelled = true;
+      if (commandClearTimerRef.current) {
+        window.clearTimeout(commandClearTimerRef.current);
+        commandClearTimerRef.current = null;
+      }
+    };
   }, [session.id]);
 
   // Safety guard: never leave active streaming/thinking indicators stuck after a run finishes or errors
@@ -395,6 +461,12 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           if (!snap) return;
           setLiveProgress(snap.progress ?? []);
           setLiveFileActivities(snap.fileActivities ?? []);
+          if (snap.activeCommand !== undefined) {
+            setActiveCommand(snap.activeCommand ?? null);
+          }
+          if (snap.browserPreview) {
+            setBrowserPreview(snap.browserPreview);
+          }
           if (snap.streamingAnswer) {
             setStreamingAnswer(
               snap.running ? snap.streamingAnswer : { ...snap.streamingAnswer, active: false }
@@ -438,15 +510,40 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         case 'file_activity': {
           const act = envelope.payload as LiveFileActivityEvent | undefined;
           if (!act) return;
+          const { content: writtenContent, ...metaAct } = act;
           setLiveFileActivities((prev) => {
-            const idx = prev.findIndex((p) => p.id === act.id);
+            const idx = prev.findIndex((p) => p.id === metaAct.id);
             if (idx >= 0) {
               const copy = prev.slice();
-              copy[idx] = act;
+              copy[idx] = metaAct;
               return copy;
             }
-            return [...prev.slice(-40), act];
+            return [...prev.slice(-40), metaAct];
           });
+
+          // Real-time Editor & File Explorer sync whenever the agent writes, edits, or deletes a workspace file
+          if (
+            act.status === 'completed' &&
+            Boolean(act.diffAvailable) &&
+            act.relativePath &&
+            (act.operation === 'creating' || act.operation === 'editing' || act.operation === 'deleting')
+          ) {
+            const revision = ++liveFileRevRef.current;
+            setLiveFileUpdate({
+              path: act.relativePath,
+              content: writtenContent,
+              revision,
+              operation: act.operation,
+            });
+            onRefreshWorkspaceFilesRef.current?.();
+            onRefreshGitRef.current?.();
+            if (act.operation !== 'deleting' && liveFollowEditorRef.current && !editorDirtyRef.current) {
+              onChangeEditorFileRef.current(act.relativePath);
+              if (activeRightPaneRef.current === null) {
+                onChangeRightPaneRef.current('editor');
+              }
+            }
+          }
           break;
         }
         case 'thought_start': {
@@ -536,6 +633,22 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           onSessionRefreshRef.current?.();
           break;
         }
+        case 'project_switched': {
+          const payload = (envelope.payload ?? {}) as {
+            projectId?: string;
+            projectName?: string;
+            rootPath?: string;
+          };
+          if (payload.projectId) {
+            onProjectSwitchedRef.current?.({
+              projectId: payload.projectId,
+              projectName: payload.projectName || 'Project',
+              rootPath: payload.rootPath || '',
+            });
+          }
+          onSessionRefreshRef.current?.();
+          break;
+        }
         case 'error':
         case 'completed':
         case 'cancelled':
@@ -562,6 +675,38 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             }
           }
           onSessionRefreshRef.current?.();
+          break;
+        }
+        case 'command_progress': {
+          const cmd = envelope.payload as LiveCommandProgressEvent | undefined;
+          if (!cmd) return;
+          if (commandClearTimerRef.current) {
+            window.clearTimeout(commandClearTimerRef.current);
+            commandClearTimerRef.current = null;
+          }
+          setActiveCommand(cmd);
+          if (cmd.status === 'completed' || cmd.status === 'failed') {
+            // Keep finished command output visible briefly so user sees final result, then auto-clear
+            commandClearTimerRef.current = window.setTimeout(() => {
+              setActiveCommand((cur) =>
+                cur && cur.id === cmd.id && (cur.status === 'completed' || cur.status === 'failed')
+                  ? null
+                  : cur
+              );
+              commandClearTimerRef.current = null;
+            }, 8000);
+          }
+          break;
+        }
+        case 'browser_preview': {
+          const preview = envelope.payload as BrowserPreviewEvent | undefined;
+          if (!preview) return;
+          setBrowserPreview(preview);
+          if (preview.status === 'running' || preview.status === 'starting') {
+            setRightPaneMaximized(false);
+            onChangeRightPaneRef.current('browser');
+            setMobileView('pane');
+          }
           break;
         }
         case 'message':
@@ -622,6 +767,56 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     () => subagents.filter((s) => s.status === 'running' || s.status === 'queued').length,
     [subagents]
   );
+
+  // Ordered most-recent-first list of files written or edited in this session for quick Editor access
+  const recentSessionFiles = useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const addPath = (p?: string | null) => {
+      if (!p || typeof p !== 'string') return;
+      const clean = p.trim();
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      ordered.push(clean);
+    };
+
+    if (liveFileUpdate && liveFileUpdate.operation !== 'deleting') {
+      addPath(liveFileUpdate.path);
+    }
+    for (let i = liveFileActivities.length - 1; i >= 0; i--) {
+      const act = liveFileActivities[i];
+      if (
+        act.status === 'completed' &&
+        act.diffAvailable &&
+        (act.operation === 'creating' || act.operation === 'editing')
+      ) {
+        addPath(act.relativePath);
+      }
+    }
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (
+        m.role === 'tool' &&
+        m.toolSuccess !== false &&
+        (m.toolName === 'write_file' || m.toolName === 'edit_file')
+      ) {
+        addPath(typeof m.toolArgs?.path === 'string' ? m.toolArgs.path : null);
+      }
+    }
+    for (let i = session.handoff.filesModified.length - 1; i >= 0; i--) {
+      addPath(session.handoff.filesModified[i]);
+    }
+    return ordered;
+  }, [liveFileUpdate, liveFileActivities, messages, session.handoff.filesModified]);
+
+  // Whenever Editor pane opens (or files appear while Editor is empty), refresh explorer and open the latest written file
+  useEffect(() => {
+    if (activeRightPane !== 'editor') return;
+    onRefreshWorkspaceFilesRef.current?.();
+    if (!activeEditorFile && recentSessionFiles.length > 0) {
+      onChangeEditorFileRef.current(recentSessionFiles[0]);
+    }
+  }, [activeRightPane, activeEditorFile, recentSessionFiles]);
 
   // Auto-scroll conversation on new messages or live streaming tokens
   useEffect(() => {
@@ -913,12 +1108,24 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         return (
           <EditorPane
             projectId={project.id}
+            sessionId={!isNoProject ? session.id : undefined}
             currentDir={currentDir}
             entries={workspaceEntries}
             activeFilePath={activeEditorFile}
+            liveFileUpdate={liveFileUpdate}
+            recentFiles={recentSessionFiles}
+            liveFollow={liveFollowEditor}
+            onToggleLiveFollow={() => setLiveFollowEditor((v) => !v)}
+            onRefreshExplorer={() => onRefreshWorkspaceFiles?.()}
             onNavigateDir={onNavigateDir}
             onOpenFile={(relPath) => onChangeEditorFile(relPath)}
-            onFileSaved={() => onRefreshGit()}
+            onFileSaved={() => {
+              onRefreshGit();
+              onRefreshWorkspaceFiles?.();
+            }}
+            onDirtyChange={(dirty) => {
+              editorDirtyRef.current = dirty;
+            }}
             onNotify={onNotify}
           />
         );
@@ -941,6 +1148,16 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
       case 'browser':
         return (
           <BrowserPreviewPane
+            previewState={browserPreview}
+            onStopPreview={async () => {
+              try {
+                await ecosystemApi.stopSessionPreview(session.id);
+                setBrowserPreview((prev) => (prev ? { ...prev, status: 'stopped' } : null));
+                onNotify('Preview server stopped.', 'info');
+              } catch (err) {
+                onNotify(err instanceof Error ? err.message : 'Unable to stop preview server.', 'error');
+              }
+            }}
             onLogVerificationNote={(note) => {
               onPromptChange(prompt ? `${prompt}\n\n${note}` : note);
               onNotify('Added browser verification note to composer', 'info');
@@ -1012,7 +1229,13 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         : []),
       { id: 'editor' as const, label: 'Editor', icon: FileCode2, hideLabelOnCompact: true },
       { id: 'terminal' as const, label: 'Terminal', icon: Terminal, hideLabelOnCompact: true },
-      { id: 'browser' as const, label: 'Browser', icon: Globe, hideLabelOnCompact: true },
+      {
+        id: 'browser' as const,
+        label: 'Browser',
+        icon: Globe,
+        badge: browserPreview?.status === 'running' ? 'Live' : null,
+        hideLabelOnCompact: true,
+      },
       {
         id: 'review' as const,
         label: 'Review',
@@ -1021,7 +1244,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         hideLabelOnCompact: true,
       },
     ],
-    [changedFileCount, artifacts.length, activeRightPane]
+    [changedFileCount, artifacts.length, activeRightPane, browserPreview?.status]
   );
 
   return (
@@ -1041,7 +1264,65 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           </Button>
 
           <div className="flex min-w-0 items-center gap-1.5 text-[13px]">
-            {projects.length > 0 && onSelectProject ? (
+            {isNoProject ? (
+              <ActionMenu
+                align="left"
+                widthClassName="w-64"
+                triggerLabel="No project workspace options"
+                triggerClassName="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-subtle)] bg-[var(--sx-panel)] px-2 text-[12px] font-medium text-[var(--sx-text-secondary)] transition-colors hover:border-[var(--sx-border-strong)] hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)]"
+                trigger={
+                  <>
+                    <Sparkles className="h-3 w-3 text-[var(--sx-accent)]" aria-hidden="true" />
+                    <span>No project</span>
+                    <ChevronDown className="h-3 w-3 opacity-60" aria-hidden="true" />
+                  </>
+                }
+                sections={[
+                  {
+                    id: 'ws-no-proj-attach-new',
+                    label: 'Attach folder to this chat',
+                    items: [
+                      ...(onCreateFolderForSession
+                        ? [
+                            {
+                              id: 'ws-create-folder-chat',
+                              label: 'Create new folder...',
+                              icon: FolderPlus,
+                              onSelect: () => onCreateFolderForSession('new_folder'),
+                            },
+                            {
+                              id: 'ws-open-folder-chat',
+                              label: 'Open existing folder...',
+                              icon: FolderOpen,
+                              onSelect: () => onCreateFolderForSession('existing_folder'),
+                            },
+                            {
+                              id: 'ws-clone-repo-chat',
+                              label: 'Clone repository...',
+                              icon: FolderGit2,
+                              onSelect: () => onCreateFolderForSession('clone_github'),
+                            },
+                          ]
+                        : []),
+                    ],
+                  },
+                  ...(projects.length > 0 && onAttachProjectToSession
+                    ? [
+                        {
+                          id: 'ws-no-proj-attach-existing',
+                          label: 'Move chat into existing project',
+                          items: projects.map((p) => ({
+                            id: `attach-${p.id}`,
+                            label: p.name,
+                            description: p.rootPath,
+                            onSelect: () => onAttachProjectToSession(p.id),
+                          })),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
+            ) : projects.length > 0 && onSelectProject ? (
               <ActionMenu
                 align="left"
                 widthClassName="w-64"
@@ -1070,7 +1351,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     id: 'ws-header-project-actions',
                     items: [
                       ...(onCreateProject
-                        ? [{ id: 'ws-new-proj', label: 'New project...', icon: Plus, onSelect: onCreateProject }]
+                        ? [{ id: 'ws-new-proj', label: 'New project...', icon: Plus, onSelect: () => onCreateProject('new_folder') }]
                         : []),
                       ...(onOpenProjectSettings
                         ? [
@@ -1102,59 +1383,74 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             <CheckCircle2 className="hidden h-3.5 w-3.5 shrink-0 text-[var(--sx-success)] sm:block" aria-hidden="true" />
           ) : null}
 
-          {/* Contextual Git Menu */}
-          <div className="hidden md:block">
-            <ActionMenu
-              align="left"
-              triggerLabel="Git operations"
-              triggerClassName="inline-flex h-7 items-center gap-1.5 rounded-[var(--sx-radius-sm)] px-2 font-mono text-[11px] text-[var(--sx-text-muted)] transition-colors hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)]"
-              trigger={
-                <>
-                  <GitBranch className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  <span className="max-w-[140px] truncate">
-                    {session.worktreeBranch || gitState?.status.branch || project.defaultBranch}
-                  </span>
-                  {session.executionTarget === 'worktree' && (
-                    <span className="text-[var(--sx-accent)]">wt</span>
-                  )}
-                  {changedFileCount > 0 && (
-                    <span className="text-[var(--sx-accent)] tabular-nums">({changedFileCount})</span>
-                  )}
-                  <ChevronDown className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
-                </>
-              }
-              sections={[
-                {
-                  id: 'git-ops',
-                  label: 'Git workspace',
-                  items: [
-                    {
-                      id: 'open-review',
-                      label: 'Review changes',
-                      shortcut: changedFileCount > 0 ? `${changedFileCount}` : undefined,
-                      icon: FileDiff,
-                      onSelect: () => {
-                        onChangeRightPane('review');
-                        setMobileView('pane');
+          {/* Contextual Git Menu (or quick Create Folder action in No-Project mode) */}
+          {isNoProject ? (
+            onCreateFolderForSession && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => onCreateFolderForSession('new_folder')}
+                className="hidden sm:inline-flex"
+                title="Create a local project folder and attach this chat to it"
+              >
+                <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Create folder</span>
+              </Button>
+            )
+          ) : (
+            <div className="hidden md:block">
+              <ActionMenu
+                align="left"
+                triggerLabel="Git operations"
+                triggerClassName="inline-flex h-7 items-center gap-1.5 rounded-[var(--sx-radius-sm)] px-2 font-mono text-[11px] text-[var(--sx-text-muted)] transition-colors hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)]"
+                trigger={
+                  <>
+                    <GitBranch className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span className="max-w-[140px] truncate">
+                      {session.worktreeBranch || gitState?.status.branch || project.defaultBranch}
+                    </span>
+                    {session.executionTarget === 'worktree' && (
+                      <span className="text-[var(--sx-accent)]">wt</span>
+                    )}
+                    {changedFileCount > 0 && (
+                      <span className="text-[var(--sx-accent)] tabular-nums">({changedFileCount})</span>
+                    )}
+                    <ChevronDown className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
+                  </>
+                }
+                sections={[
+                  {
+                    id: 'git-ops',
+                    label: 'Git workspace',
+                    items: [
+                      {
+                        id: 'open-review',
+                        label: 'Review changes',
+                        shortcut: changedFileCount > 0 ? `${changedFileCount}` : undefined,
+                        icon: FileDiff,
+                        onSelect: () => {
+                          onChangeRightPane('review');
+                          setMobileView('pane');
+                        },
                       },
-                    },
-                    {
-                      id: 'checkpoint',
-                      label: 'Create Git checkpoint',
-                      icon: History,
-                      onSelect: onCreateCheckpoint,
-                    },
-                    {
-                      id: 'refresh-git',
-                      label: 'Refresh Git status',
-                      icon: RefreshCw,
-                      onSelect: onRefreshGit,
-                    },
-                  ],
-                },
-              ]}
-            />
-          </div>
+                      {
+                        id: 'checkpoint',
+                        label: 'Create Git checkpoint',
+                        icon: History,
+                        onSelect: onCreateCheckpoint,
+                      },
+                      {
+                        id: 'refresh-git',
+                        label: 'Refresh Git status',
+                        icon: RefreshCw,
+                        onSelect: onRefreshGit,
+                      },
+                    ],
+                  },
+                ]}
+              />
+            </div>
+          )}
         </div>
 
         {/* Right Zone: Unified Workspace View Switcher + Live Run Controls (when running) + Session Overflow Menu */}
@@ -1333,8 +1629,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               onStopGeneration={onCancelRun}
               onRetryLastPrompt={() => {
                 const lastUser = [...messages].reverse().find((m) => m.role === 'user');
-                if (lastUser?.content) {
-                  onQuickPrompt(lastUser.content);
+                const promptText = lastUser?.content ?? '';
+                if (onRetryContinue) {
+                  onRetryContinue(promptText);
+                } else if (promptText) {
+                  onQuickPrompt(promptText);
                 }
               }}
               onResolveApproval={onResolveApproval}
@@ -1393,13 +1692,22 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             </div>
           )}
 
-          {/* Compact File Modification Strip + Composer-Docked Approvals & Clarifying Questions + Unified Task Composer */}
+          {/* Compact Project Progress + Composer-Docked Approvals & Live Command Progress + Unified Task Composer */}
           <div className="shrink-0 px-4 pb-4 pt-1 sm:px-6">
             <div className="mx-auto w-full max-w-[760px]">
-              {/* Harmful Command Permission Bar — anchored directly above the prompt box with matching surface colors */}
+              {/* Persistent Project Completion Progress Counter */}
+              <ProjectProgressBar
+                planSteps={session.handoff.currentPlan}
+                artifacts={artifacts}
+                isRunning={isRunning}
+              />
+
+              {/* Command Permission & Live Execution Progress Bar — anchored directly above the prompt box */}
               <WorkspaceApprovalBar
                 pendingApprovals={pendingApprovals}
                 recentSettledApproval={recentSettledApproval}
+                activeCommand={activeCommand}
+                onDismissCommand={() => setActiveCommand(null)}
                 onDismissSettled={() => {
                   if (recentSettledApproval) setDismissedSettledApprovalId(recentSettledApproval.id);
                 }}
@@ -1576,13 +1884,15 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
               <div className="min-h-0 flex-1 overflow-hidden">{renderRightPaneBody()}</div>
 
-              {/* Mobile fallback: keep approvals & clarifying questions visible when viewing full-screen Editor/Terminal pane */}
+              {/* Mobile fallback: keep approvals, live command progress & clarifying questions visible when viewing full-screen Editor/Terminal pane */}
               {mobileView === 'pane' &&
-                (pendingApprovals.length > 0 || questions.some((q) => q.status === 'pending')) && (
+                (pendingApprovals.length > 0 || Boolean(activeCommand) || questions.some((q) => q.status === 'pending')) && (
                   <div className="shrink-0 border-t border-[var(--sx-border-subtle)] bg-[var(--sx-canvas)] px-3 pt-2.5 pb-1 lg:hidden">
                     <WorkspaceApprovalBar
                       pendingApprovals={pendingApprovals}
                       recentSettledApproval={recentSettledApproval}
+                      activeCommand={activeCommand}
+                      onDismissCommand={() => setActiveCommand(null)}
                       onDismissSettled={() => {
                         if (recentSettledApproval) setDismissedSettledApprovalId(recentSettledApproval.id);
                       }}

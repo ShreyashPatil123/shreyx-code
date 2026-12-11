@@ -11,6 +11,8 @@ import {
   Cpu,
   Filter,
   FolderGit2,
+  FolderOpen,
+  FolderPlus,
   GitBranch,
   Loader2,
   LogIn,
@@ -26,6 +28,7 @@ import {
   Plus,
   Search,
   Settings,
+  Sparkles,
   Star,
   Trash2,
   X,
@@ -41,21 +44,23 @@ import {
 } from './api/client';
 import { ecosystemApi, setEcosystemUnauthorizedHandler } from './api/ecosystemClient';
 import type { AuthStateResponse } from './core/auth/types';
-import type {
-  AgentRole,
-  ApprovalRequest,
-  ApprovalScopeMode,
-  AuditEvent,
-  EvaluationRun,
-  ExecutionEnvironment,
-  ProviderWithStatus,
-  QuestionAnswerItem,
-  ReasoningEffort,
-  RoutingMode,
-  RoutingPolicy,
-  ScheduledTaskRecord,
-  SessionRecord,
-  ShreyXTheme,
+import {
+  NO_PROJECT_WORKSPACE_ID,
+  isNoProjectId,
+  type AgentRole,
+  type ApprovalRequest,
+  type ApprovalScopeMode,
+  type AuditEvent,
+  type EvaluationRun,
+  type ExecutionEnvironment,
+  type ProviderWithStatus,
+  type QuestionAnswerItem,
+  type ReasoningEffort,
+  type RoutingMode,
+  type RoutingPolicy,
+  type ScheduledTaskRecord,
+  type SessionRecord,
+  type ShreyXTheme,
 } from './core/types';
 import { HomeView } from './components/HomeView';
 import { WorkspaceView, type DockPaneId } from './components/WorkspaceView';
@@ -79,6 +84,7 @@ import { normalizeTheme, type SlashCommandDef } from './utils/workspaceUtils';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
   auth as firebaseAuth,
+  deleteFirebaseAccountData,
   isFirebaseConfigured,
   loadOrCreateFirestoreProfile,
   saveFirestoreOnboarding,
@@ -104,6 +110,57 @@ const DEFAULT_POLICY: RoutingPolicy = {
   maxCostPerSessionUsd: null,
   roleOverrides: {},
   manualModelId: null,
+};
+
+const NO_PROJECT_VIRTUAL_CLIENT: EnrichedProjectClient = {
+  id: NO_PROJECT_WORKSPACE_ID,
+  name: 'No Project',
+  rootPath: '',
+  description: 'Direct chat without a selected workspace folder.',
+  defaultBranch: 'main',
+  allowNetwork: false,
+  autoApproveReadTools: true,
+  autoApproveSafeCommands: true,
+  icon: 'sparkles',
+  color: '#64748b',
+  category: '',
+  pinned: false,
+  favorite: false,
+  workspaceType: 'local',
+  secondaryFolders: [],
+  settings: {
+    customInstructions: '',
+    preferredModelId: null,
+    routingModeOverride: null,
+    defaultRunMode: 'autonomous',
+    defaultExecutionTarget: 'local',
+    buildCommand: '',
+    testCommand: '',
+    autoCheckpoint: false,
+    devServerUrl: '',
+    defaultShell: '',
+    enabledMcpServerIds: null,
+    enabledPluginIds: null,
+    envVars: {},
+  },
+  lastOpenedAt: null,
+  remoteUrl: null,
+  createdAt: '',
+  updatedAt: '',
+  exists: false,
+  sessionCount: 0,
+  activeSessionCount: 0,
+  lastActivityAt: '',
+  git: {
+    isGitRepo: false,
+    branch: '',
+    clean: true,
+    modified: [],
+    untracked: [],
+    staged: [],
+  },
+  worktrees: [],
+  secondaryFolderStatuses: [],
 };
 
 type SessionFilter = 'all' | 'active' | 'paused' | 'completed' | 'archived';
@@ -139,9 +196,15 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [freeFinderOpen, setFreeFinderOpen] = useState(false);
   const [createProjectModalOpen, setCreateProjectModalOpen] = useState(false);
+  const [createProjectInitialTab, setCreateProjectInitialTab] = useState<'new_folder' | 'existing_folder' | 'clone_github'>('existing_folder');
+  const [pendingAttachSessionId, setPendingAttachSessionId] = useState<string | null>(null);
   const [settingsProject, setSettingsProject] = useState<EnrichedProjectClient | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<'signin' | 'signup'>('signin');
+  const [deleteAccountModalOpen, setDeleteAccountModalOpen] = useState(false);
+  const [deleteAccountConfirm, setDeleteAccountConfirm] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
   const [connectionsTab, setConnectionsTab] = useState<ConnectionsTabId>('overview');
   const [authState, setAuthState] = useState<AuthStateResponse | null>(null);
   const [connectionIssuesCount, setConnectionIssuesCount] = useState(0);
@@ -174,6 +237,8 @@ export default function App() {
 
   // Workspace explorer & Git state
   const [currentDir, setCurrentDir] = useState('.');
+  const currentDirRef = useRef('.');
+  const workspaceRefreshTimerRef = useRef<number | null>(null);
   const [workspaceEntries, setWorkspaceEntries] = useState<WorkspaceFileEntry[]>([]);
   const [rootWorkspaceFiles, setRootWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
   const [gitState, setGitState] = useState<WorkspaceGitResponse | null>(null);
@@ -249,10 +314,30 @@ export default function App() {
     setWorkspaceLoading(false);
   }, []);
 
+  const openProjectModal = useCallback(
+    (
+      tab: 'new_folder' | 'existing_folder' | 'clone_github' = 'existing_folder',
+      attachSessionId: string | null = null
+    ) => {
+      setCreateProjectInitialTab(tab);
+      setPendingAttachSessionId(attachSessionId);
+      setCreateProjectModalOpen(true);
+    },
+    []
+  );
+
   const activeProject = useMemo(
-    () => projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null,
+    () => projects.find((p) => p.id === activeProjectId) ?? null,
     [projects, activeProjectId]
   );
+
+  const sessionProject = useMemo<EnrichedProjectClient | null>(() => {
+    if (!sessionDetail) return activeProject;
+    if (isNoProjectId(sessionDetail.session.projectId)) {
+      return NO_PROJECT_VIRTUAL_CLIENT;
+    }
+    return projects.find((p) => p.id === sessionDetail.session.projectId) ?? activeProject;
+  }, [sessionDetail, projects, activeProject]);
 
   // Build model options for Composer dropdown
   const availableModels = useMemo<ComposerModelOption[]>(() => {
@@ -320,13 +405,12 @@ export default function App() {
 
     setActiveProjectId((prev) => {
       if (prev && projRes.projects.some((p) => p.id === prev)) return prev;
-      const nextId = projRes.projects[0]?.id ?? '';
       try {
-        if (nextId) window.localStorage.setItem('shreyx-active-project', nextId);
+        window.localStorage.removeItem('shreyx-active-project');
       } catch {
         // ignore storage errors
       }
-      return nextId;
+      return '';
     });
   }, []);
 
@@ -412,6 +496,7 @@ export default function App() {
   const loadWorkspaceFiles = useCallback(async (projectId: string, dir = '.', sessionId?: string) => {
     try {
       const res = await api.listWorkspaceFiles(projectId, dir, sessionId);
+      currentDirRef.current = res.directory;
       setCurrentDir(res.directory);
       setWorkspaceEntries(res.entries);
       if (dir === '.') {
@@ -609,16 +694,45 @@ export default function App() {
         sessionDetail.subagents.some((s) => s.status === 'running' || s.status === 'queued'))
   );
 
+  const scheduleWorkspaceFilesRefresh = useCallback(() => {
+    if (authPhase !== 'authenticated' || !activeProject) return;
+    if (workspaceRefreshTimerRef.current !== null) {
+      window.clearTimeout(workspaceRefreshTimerRef.current);
+    }
+    const projectId = activeProject.id;
+    const sessionId = activeWorktreeSessionId;
+    workspaceRefreshTimerRef.current = window.setTimeout(() => {
+      workspaceRefreshTimerRef.current = null;
+      const dir = currentDirRef.current || '.';
+      void loadWorkspaceFiles(projectId, dir, sessionId);
+      if (dir !== '.') {
+        void api
+          .listWorkspaceFiles(projectId, '.', sessionId)
+          .then((res) => setRootWorkspaceFiles(res.entries))
+          .catch(() => {});
+      }
+    }, 200);
+  }, [authPhase, activeProject, activeWorktreeSessionId, loadWorkspaceFiles]);
+
+  useEffect(() => {
+    return () => {
+      if (workspaceRefreshTimerRef.current !== null) {
+        window.clearTimeout(workspaceRefreshTimerRef.current);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (authPhase !== 'authenticated' || !activeSessionId || !isSessionRunning) return;
     const id = window.setInterval(() => {
       void loadSessionDetail(activeSessionId);
       if (activeProject) {
         void loadWorkspaceGit(activeProject.id, activeSessionId);
+        void loadWorkspaceFiles(activeProject.id, currentDirRef.current || '.', activeSessionId);
       }
     }, 1500);
     return () => window.clearInterval(id);
-  }, [authPhase, activeSessionId, isSessionRunning, activeProject, loadSessionDetail, loadWorkspaceGit]);
+  }, [authPhase, activeSessionId, isSessionRunning, activeProject, loadSessionDetail, loadWorkspaceGit, loadWorkspaceFiles]);
 
   // Global workspace keyboard shortcuts ONLY active when authenticated
   useEffect(() => {
@@ -693,26 +807,60 @@ export default function App() {
     [projects, sessions, activeSessionId, navSection]
   );
 
+  const selectNoProjectMode = useCallback(
+    (opts?: { navigateHome?: boolean; keepSession?: boolean }) => {
+      setActiveProjectId('');
+      try {
+        window.localStorage.removeItem('shreyx-active-project');
+      } catch {
+        // ignore storage failure
+      }
+      setCurrentDir('.');
+      setAttachedFiles([]);
+      setActiveEditorFile(null);
+      setWorkspaceEntries([]);
+      setRootWorkspaceFiles([]);
+      setGitState(null);
+      setEnvironment('local');
+      if (!opts?.keepSession) {
+        setActiveSessionId(null);
+        setSessionDetail(null);
+      }
+      if (opts?.navigateHome !== false) {
+        setNavSection('home');
+      }
+      setMobileDrawerOpen(false);
+    },
+    []
+  );
+
   // Open a session cleanly (always aligns active project to session's original project)
   const openSession = useCallback(
     (sessionId: string) => {
       const target = sessions.find((s) => s.id === sessionId);
-      if (target && target.projectId !== activeProjectId) {
-        selectProject(target.projectId, { keepSession: true });
+      if (target) {
+        if (isNoProjectId(target.projectId)) {
+          if (activeProjectId) {
+            selectNoProjectMode({ navigateHome: false, keepSession: true });
+          }
+        } else if (target.projectId !== activeProjectId) {
+          selectProject(target.projectId, { keepSession: true });
+        }
       }
       setActiveSessionId(sessionId);
       setNavSection('session');
       setMobileDrawerOpen(false);
     },
-    [sessions, activeProjectId, selectProject]
+    [sessions, activeProjectId, selectProject, selectNoProjectMode]
   );
 
   const openSessionsNav = useCallback(() => {
-    const projectSessions = sessions.filter((s) => s.projectId === activeProject?.id && !s.archived);
-    if (activeSessionId && sessions.some((s) => s.id === activeSessionId && s.projectId === activeProject?.id)) {
+    const targetProjectId = activeProject?.id ?? NO_PROJECT_WORKSPACE_ID;
+    const scopedSessions = sessions.filter((s) => s.projectId === targetProjectId && !s.archived);
+    if (activeSessionId && sessions.some((s) => s.id === activeSessionId)) {
       setNavSection('session');
-    } else if (projectSessions[0]) {
-      openSession(projectSessions[0].id);
+    } else if (scopedSessions[0]) {
+      openSession(scopedSessions[0].id);
     } else if (sessions[0]) {
       openSession(sessions[0].id);
     } else {
@@ -737,22 +885,32 @@ export default function App() {
     [attachedFiles, environment]
   );
 
-  // Start a new session straight from Home screen prompt
+  // Start a new session straight from Home screen prompt (works in both Project & No-Project mode)
   const handleStartNewSessionWithPrompt = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeProject || !prompt.trim() || submitting) return;
+    if (!prompt.trim() || submitting) return;
     setSubmitting(true);
     const rawText = prompt.trim();
     const title = rawText.length > 56 ? `${rawText.slice(0, 56).trim()}…` : rawText;
     const dispatched = buildDispatchedPrompt(rawText);
     try {
-      const { session } = await api.createSession({
-        projectId: activeProject.id,
-        title,
-        mode: runMode,
-        routingMode: activeProject.settings?.routingModeOverride || routingPolicy.mode,
-        executionTarget: environment === 'worktree' ? 'worktree' : 'local',
-      });
+      const { session } = await api.createSession(
+        activeProject
+          ? {
+              projectId: activeProject.id,
+              title,
+              mode: runMode,
+              routingMode: activeProject.settings?.routingModeOverride || routingPolicy.mode,
+              executionTarget: environment === 'worktree' ? 'worktree' : 'local',
+            }
+          : {
+              noProject: true,
+              title,
+              mode: runMode,
+              routingMode: routingPolicy.mode,
+              executionTarget: 'local',
+            }
+      );
       setSessions((prev) => [session, ...prev]);
       setActiveSessionId(session.id);
       setNavSection('session');
@@ -774,21 +932,71 @@ export default function App() {
     }
   };
 
-  // Send a turn inside an existing session
-  const dispatchTurnToActiveSession = async (rawText: string) => {
-    if (!activeSessionId || !rawText.trim() || submitting) return;
+  // Bind an existing No-Project chat into a real project folder
+  const handleAttachProjectToSession = useCallback(
+    async (sessionId: string, projectId: string) => {
+      try {
+        const res = await api.attachSessionProject(sessionId, projectId);
+        await refreshCoreData();
+        setActiveProjectId(res.project.id);
+        try {
+          window.localStorage.setItem('shreyx-active-project', res.project.id);
+        } catch {
+          // ignore storage failure
+        }
+        await loadSessionDetail(sessionId);
+        void loadWorkspaceFiles(res.project.id, '.', sessionId);
+        void loadWorkspaceGit(res.project.id, sessionId);
+        notify(`Switched chat into project "${res.project.name}".`, 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Unable to attach project folder.', 'error');
+      }
+    },
+    [refreshCoreData, loadSessionDetail, loadWorkspaceFiles, loadWorkspaceGit, notify]
+  );
+
+  // Sync UI automatically when the agent creates a folder mid-chat via create_project_folder
+  const handleSessionProjectSwitched = useCallback(
+    async (info: { projectId: string; projectName: string; rootPath: string }) => {
+      await refreshCoreData();
+      setActiveProjectId(info.projectId);
+      try {
+        window.localStorage.setItem('shreyx-active-project', info.projectId);
+      } catch {
+        // ignore storage failure
+      }
+      if (activeSessionId) {
+        await loadSessionDetail(activeSessionId);
+        void loadWorkspaceFiles(info.projectId, '.', activeSessionId);
+        void loadWorkspaceGit(info.projectId, activeSessionId);
+      }
+      notify(`Created folder & switched chat to "${info.projectName}".`, 'success');
+    },
+    [refreshCoreData, activeSessionId, loadSessionDetail, loadWorkspaceFiles, loadWorkspaceGit, notify]
+  );
+
+  // Send a turn inside an existing session (or resume from the last checkpoint on Retry)
+  const dispatchTurnToActiveSession = async (
+    rawText: string,
+    options?: { resumeFromCheckpoint?: boolean }
+  ) => {
+    const isResume = Boolean(options?.resumeFromCheckpoint);
+    if (!activeSessionId || (!isResume && !rawText.trim()) || submitting) return;
     setSubmitting(true);
-    const dispatched = buildDispatchedPrompt(rawText);
+    const dispatched = isResume ? rawText.trim() : buildDispatchedPrompt(rawText);
     try {
       await api.runSessionTurn(activeSessionId, {
-        prompt: dispatched,
+        prompt: dispatched || undefined,
         mode: runMode,
         role: selectedRole,
         modelOverrideId: selectedModelOverride || null,
         reasoningEffort,
+        resumeFromCheckpoint: isResume,
       });
-      setPrompt('');
-      setAttachedFiles([]);
+      if (!isResume) {
+        setPrompt('');
+        setAttachedFiles([]);
+      }
       await loadSessionDetail(activeSessionId);
       if (activeProject) void loadWorkspaceGit(activeProject.id);
     } catch (err) {
@@ -997,10 +1205,21 @@ export default function App() {
     });
   }, [projects, sidebarSearch, filteredSessions]);
 
+  const noProjectSessions = useMemo(
+    () => filteredSessions.filter((s) => isNoProjectId(s.projectId)),
+    [filteredSessions]
+  );
+
+  const totalNoProjectSessionsCount = useMemo(
+    () => sessions.filter((s) => isNoProjectId(s.projectId) && !s.archived).length,
+    [sessions]
+  );
+
   const sessionsByProject = useMemo(() => {
     const map = new Map<string, SessionRecord[]>();
     for (const p of projects) map.set(p.id, []);
     for (const s of filteredSessions) {
+      if (isNoProjectId(s.projectId)) continue;
       const arr = map.get(s.projectId) ?? [];
       arr.push(s);
       map.set(s.projectId, arr);
@@ -1106,7 +1325,7 @@ export default function App() {
         </div>
       </div>
 
-      {/* Primary Sidebar Action: New Session */}
+      {/* Primary Sidebar Action: New Chat / Session */}
       <div className="px-3 pb-3 pt-0.5">
         <Button
           variant="primary"
@@ -1118,7 +1337,7 @@ export default function App() {
           className="w-full justify-center"
         >
           <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>New session</span>
+          <span>{activeProject ? 'New session' : 'New chat'}</span>
         </Button>
       </div>
 
@@ -1131,7 +1350,7 @@ export default function App() {
             rightSlot={
               <button
                 type="button"
-                onClick={() => setCreateProjectModalOpen(true)}
+                onClick={() => openProjectModal('new_folder')}
                 title="New project"
                 aria-label="Create new project"
                 className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--sx-text-muted)] transition-colors hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)]"
@@ -1140,6 +1359,15 @@ export default function App() {
               </button>
             }
           >
+            {renderNavRow(
+              'no-project',
+              'No project',
+              Sparkles,
+              (navSection === 'home' && !activeProject) ||
+                (navSection === 'session' && isNoProjectId(sessionDetail?.session.projectId)),
+              () => selectNoProjectMode({ navigateHome: true }),
+              totalNoProjectSessionsCount
+            )}
             {renderNavRow(
               'projects',
               'Projects',
@@ -1155,7 +1383,7 @@ export default function App() {
               'sessions',
               'Sessions',
               MessageSquare,
-              navSection === 'session',
+              navSection === 'session' && !isNoProjectId(sessionDetail?.session.projectId),
               openSessionsNav,
               sessions.filter((s) => !s.archived).length
             )}
@@ -1273,8 +1501,179 @@ export default function App() {
               </div>
             )}
 
+            {/* Dedicated No-Project Chats Group (Antigravity style) */}
+            {(noProjectSessions.length > 0 || !sidebarSearch.trim()) && (
+              <div className="mb-1.5">
+                <div
+                  className={`group flex items-center justify-between gap-1 rounded-[var(--sx-radius-sm)] pr-1 transition-colors ${
+                    !activeProject
+                      ? 'bg-[var(--sx-hover)]/55 text-[var(--sx-text-primary)]'
+                      : 'text-[var(--sx-text-muted)] hover:bg-[var(--sx-hover)]/45 hover:text-[var(--sx-text-secondary)]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      selectNoProjectMode({ navigateHome: true });
+                      setCollapsedProjects((prev) => ({
+                        ...prev,
+                        [NO_PROJECT_WORKSPACE_ID]: false,
+                      }));
+                    }}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 px-1.5 py-1 text-left text-[11.5px] font-medium"
+                  >
+                    {collapsedProjects[NO_PROJECT_WORKSPACE_ID] ? (
+                      <ChevronRight className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
+                    )}
+                    <Sparkles className="h-3 w-3 shrink-0 text-[var(--sx-accent)]" aria-hidden="true" />
+                    <span className="truncate">No project</span>
+                  </button>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <span className="font-mono text-[10px] opacity-70 tabular-nums">{noProjectSessions.length}</span>
+                    <button
+                      type="button"
+                      onClick={() => selectNoProjectMode({ navigateHome: true })}
+                      title="New No-Project chat"
+                      aria-label="New No-Project chat"
+                      className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--sx-text-muted)] opacity-0 transition-opacity hover:bg-[var(--sx-surface)] hover:text-[var(--sx-text-primary)] group-hover:opacity-100 focus:opacity-100"
+                    >
+                      <Plus className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+
+                {!collapsedProjects[NO_PROJECT_WORKSPACE_ID] && noProjectSessions.length > 0 && (
+                  <div className="mt-0.5 space-y-0.5 pl-4">
+                    {noProjectSessions.map((s) => {
+                      const isSelected = navSection === 'session' && activeSessionId === s.id;
+                      const isRenaming = renamingSessionId === s.id;
+                      const running = [
+                        'understand',
+                        'gather_context',
+                        'plan',
+                        'execute',
+                        'observe',
+                        'evaluate',
+                        'correct',
+                        'verify',
+                      ].includes(s.status);
+                      return (
+                        <div
+                          key={s.id}
+                          className={`group flex items-center justify-between gap-1 rounded-[var(--sx-radius-sm)] pr-1 transition-colors ${
+                            isSelected
+                              ? 'bg-[var(--sx-hover)] text-[var(--sx-text-primary)]'
+                              : 'text-[var(--sx-text-secondary)] hover:bg-[var(--sx-hover)]/60 hover:text-[var(--sx-text-primary)]'
+                          }`}
+                        >
+                          {isRenaming ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void handleRenameSession(s.id, renameSessionDraft);
+                              }}
+                              className="flex flex-1 items-center gap-1 px-1.5 py-1"
+                            >
+                              <input
+                                type="text"
+                                autoFocus
+                                value={renameSessionDraft}
+                                onChange={(e) => setRenameSessionDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Escape') setRenamingSessionId(null);
+                                }}
+                                className="h-6 min-w-0 flex-1 rounded border border-[var(--sx-border-strong)] bg-[var(--sx-surface)] px-1.5 text-[11.5px] text-[var(--sx-text-primary)] focus:outline-none"
+                              />
+                              <button
+                                type="submit"
+                                aria-label="Confirm session rename"
+                                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--sx-accent)] hover:bg-[var(--sx-surface)]"
+                              >
+                                <Check className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            </form>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openSession(s.id)}
+                                className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-[12px]"
+                              >
+                                {running ? (
+                                  <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--sx-accent)]" aria-hidden="true" />
+                                ) : s.status === 'completed' ? (
+                                  <CheckCircle2 className="h-3 w-3 shrink-0 text-[var(--sx-success)]" aria-hidden="true" />
+                                ) : (
+                                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--sx-border-strong)]" />
+                                )}
+                                <span className="truncate">{s.title}</span>
+                              </button>
+                              <div className="opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                                <ActionMenu
+                                  align="right"
+                                  widthClassName="w-44"
+                                  triggerLabel={`Actions for ${s.title}`}
+                                  triggerClassName="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--sx-text-muted)] hover:bg-[var(--sx-surface)] hover:text-[var(--sx-text-primary)]"
+                                  trigger={<MoreHorizontal className="h-3.5 w-3.5" aria-hidden="true" />}
+                                  sections={[
+                                    {
+                                      id: 'noproj-sess-row',
+                                      items: [
+                                        {
+                                          id: 'open',
+                                          label: 'Open chat',
+                                          icon: MessageSquare,
+                                          onSelect: () => openSession(s.id),
+                                        },
+                                        {
+                                          id: 'create-folder',
+                                          label: 'Attach new folder...',
+                                          icon: FolderPlus,
+                                          onSelect: () => openProjectModal('new_folder', s.id),
+                                        },
+                                        {
+                                          id: 'rename',
+                                          label: 'Rename chat',
+                                          icon: Pencil,
+                                          onSelect: () => {
+                                            setRenamingSessionId(s.id);
+                                            setRenameSessionDraft(s.title);
+                                          },
+                                        },
+                                        {
+                                          id: 'archive',
+                                          label: s.archived ? 'Restore chat' : 'Archive chat',
+                                          icon: s.archived ? ArchiveRestore : Archive,
+                                          onSelect: () => void handleArchiveSession(s.id, !s.archived),
+                                        },
+                                        {
+                                          id: 'delete',
+                                          label: 'Delete chat',
+                                          icon: Trash2,
+                                          danger: true,
+                                          onSelect: () => void handleDeleteSession(s.id),
+                                        },
+                                      ],
+                                    },
+                                  ]}
+                                />
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             {sidebarProjects.length === 0 ? (
-              <div className="px-2.5 py-2 text-[11.5px] text-[var(--sx-text-muted)]">No matching projects</div>
+              noProjectSessions.length === 0 ? (
+                <div className="px-2.5 py-2 text-[11.5px] text-[var(--sx-text-muted)]">No projects yet</div>
+              ) : null
             ) : (
               sidebarProjects.map((proj) => {
                 const projSessions = sessionsByProject.get(proj.id) ?? [];
@@ -1524,10 +1923,16 @@ export default function App() {
                       : activeProject?.name || 'Workspace'}
                   </div>
                   <div className="flex items-center gap-1 truncate font-mono text-[10.5px] text-[var(--sx-text-muted)]">
-                    <GitBranch className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                    <span className="truncate">
-                      {gitState?.status.branch || activeProject?.defaultBranch || 'main'}
-                    </span>
+                    {activeProject ? (
+                      <>
+                        <GitBranch className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                        <span className="truncate">
+                          {gitState?.status.branch || activeProject.defaultBranch || 'main'}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="truncate">No project</span>
+                    )}
                     {!authState?.authenticated && (
                       <span className="shrink-0 text-[var(--sx-text-muted)]">
                         · {authState?.offlineLocalMode ? 'local' : 'sign in'}
@@ -1573,6 +1978,18 @@ export default function App() {
                         icon: LogOut,
                         onSelect: () => {
                           void handleSignOut();
+                        },
+                      },
+                      {
+                        id: 'delete-account-action',
+                        label: 'Delete account...',
+                        icon: Trash2,
+                        danger: true,
+                        onSelect: () => {
+                          setDeleteAccountConfirm('');
+                          setDeleteAccountError(null);
+                          setDeleteAccountModalOpen(true);
+                          setMobileDrawerOpen(false);
                         },
                       },
                     ]
@@ -1773,13 +2190,14 @@ export default function App() {
 
         {/* Active View Router */}
         <div className="min-h-0 flex-1 overflow-hidden">
-          {navSection === 'home' && activeProject && (
+          {navSection === 'home' && (
             <HomeView
               projects={projects}
               activeProject={activeProject}
               activeBranch={gitState?.status.branch}
               onSelectProject={(pid) => selectProject(pid)}
-              onCreateProject={() => setCreateProjectModalOpen(true)}
+              onSelectNoProject={() => selectNoProjectMode({ navigateHome: true })}
+              onCreateProject={(tab) => openProjectModal(tab ?? 'new_folder')}
               onOpenProjectSettings={(p) => setSettingsProject(p)}
               onOpenProjectsPage={() => setNavSection('projects')}
               recentSessions={sessions}
@@ -1810,27 +2228,17 @@ export default function App() {
             />
           )}
 
-          {navSection === 'home' && !activeProject && (
-            <div className="flex h-full flex-col items-center justify-center px-6 text-center">
-              <h1 className="text-[22px] font-semibold text-[var(--sx-text-primary)]">Welcome to ShreyX Code</h1>
-              <p className="mt-1.5 max-w-md text-[13px] text-[var(--sx-text-secondary)]">
-                Create a new local workspace, open an existing directory, or clone a GitHub repository to start coding.
-              </p>
-              <div className="mt-5">
-                <Button variant="primary" size="md" onClick={() => setCreateProjectModalOpen(true)}>
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>New Project</span>
-                </Button>
-              </div>
-            </div>
-          )}
-
-          {navSection === 'session' && activeProject && sessionDetail && (
+          {navSection === 'session' && sessionProject && sessionDetail && (
             <WorkspaceView
-              project={activeProject}
+              project={sessionProject}
               projects={projects}
               onSelectProject={(pid) => selectProject(pid, { navigateHome: true })}
-              onCreateProject={() => setCreateProjectModalOpen(true)}
+              onAttachProjectToSession={(pid) => {
+                if (activeSessionId) void handleAttachProjectToSession(activeSessionId, pid);
+              }}
+              onCreateProject={(tab) => openProjectModal(tab ?? 'new_folder')}
+              onCreateFolderForSession={(tab) => openProjectModal(tab ?? 'new_folder', activeSessionId)}
+              onProjectSwitched={(info) => void handleSessionProjectSwitched(info)}
               onOpenProjectSettings={(p) => setSettingsProject(p)}
               onOpenProjectsPage={() => setNavSection('projects')}
               session={sessionDetail.session}
@@ -1865,6 +2273,9 @@ export default function App() {
               submitting={submitting}
               onSubmitPrompt={handleSubmitSessionPrompt}
               onQuickPrompt={(text) => void dispatchTurnToActiveSession(text)}
+              onRetryContinue={(promptText) =>
+                void dispatchTurnToActiveSession(promptText, { resumeFromCheckpoint: true })
+              }
               onPauseRun={() => {
                 if (activeSessionId) void api.pauseSession(activeSessionId).then(() => loadSessionDetail(activeSessionId));
               }}
@@ -1898,10 +2309,13 @@ export default function App() {
               onNavigateDir={(dir) => {
                 if (activeProject) void loadWorkspaceFiles(activeProject.id, dir, activeWorktreeSessionId);
               }}
+              onRefreshWorkspaceFiles={scheduleWorkspaceFilesRefresh}
               onRefreshGit={() => {
                 if (activeProject) void loadWorkspaceGit(activeProject.id, activeWorktreeSessionId);
               }}
-              onCreateCheckpoint={() => void handleCreateCheckpoint(activeProject.id)}
+              onCreateCheckpoint={() => {
+                if (activeProject) void handleCreateCheckpoint(activeProject.id);
+              }}
               onRollbackFile={(relPath) => void handleRollbackFile(relPath)}
               onSlashAction={handleSlashAction}
               onOpenFreeFinder={() => setFreeFinderOpen(true)}
@@ -1918,7 +2332,10 @@ export default function App() {
               liveSnapshot={sessionDetail.liveSnapshot}
               onSessionRefresh={() => {
                 if (activeSessionId) void loadSessionDetail(activeSessionId);
-                if (activeProject) void loadWorkspaceGit(activeProject.id, activeWorktreeSessionId);
+                if (activeProject) {
+                  void loadWorkspaceGit(activeProject.id, activeWorktreeSessionId);
+                  scheduleWorkspaceFilesRefresh();
+                }
               }}
             />
           )}
@@ -1940,6 +2357,19 @@ export default function App() {
               onDefaultProjectsDirChanged={(nextDir) => setDefaultProjectsDir(nextDir)}
               onNotify={notify}
             />
+          )}
+
+          {navSection === 'schedules' && !activeProject && (
+            <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+              <p className="text-[13px] text-[var(--sx-text-secondary)]">
+                Open or create a project folder to manage scheduled tasks.
+              </p>
+              <div className="mt-4">
+                <Button variant="primary" size="sm" onClick={() => openProjectModal('existing_folder')}>
+                  <FolderOpen className="h-3.5 w-3.5" /> Open Folder
+                </Button>
+              </div>
+            </div>
           )}
 
           {navSection === 'schedules' && activeProject && (
@@ -1994,6 +2424,29 @@ export default function App() {
             />
           )}
 
+          {navSection === 'settings' && !activeProject && (
+            <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+              <p className="text-[13px] text-[var(--sx-text-secondary)]">
+                Open or create a project folder to configure workspace settings, or manage your account in Connections.
+              </p>
+              <div className="mt-4 flex items-center gap-2">
+                <Button variant="primary" size="sm" onClick={() => openProjectModal('existing_folder')}>
+                  <FolderOpen className="h-3.5 w-3.5" /> Open Folder
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setConnectionsTab('accounts');
+                    setNavSection('connections');
+                  }}
+                >
+                  Account Settings
+                </Button>
+              </div>
+            </div>
+          )}
+
           {navSection === 'settings' && activeProject && (
             <SettingsView
               theme={theme}
@@ -2043,10 +2496,21 @@ export default function App() {
       {/* Create New / Open / Clone Project Modal */}
       <CreateProjectModal
         open={createProjectModalOpen}
+        initialTab={createProjectInitialTab}
         defaultProjectsDir={defaultProjectsDir}
         existingCategories={existingProjectCategories}
-        onClose={() => setCreateProjectModalOpen(false)}
+        onClose={() => {
+          setCreateProjectModalOpen(false);
+          setPendingAttachSessionId(null);
+        }}
         onCreated={async (created) => {
+          const attachId = pendingAttachSessionId;
+          setPendingAttachSessionId(null);
+          if (attachId) {
+            await handleAttachProjectToSession(attachId, created.id);
+            setNavSection('session');
+            return;
+          }
           await refreshCoreData();
           setActiveProjectId(created.id);
           try {
@@ -2062,6 +2526,105 @@ export default function App() {
           setNavSection('connections');
         }}
       />
+
+      {/* Quick Delete Account Confirmation Modal */}
+      {deleteAccountModalOpen && authState?.authenticated && authState.account && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const isPassword = authState.account?.authProvider === 'password';
+              if (!deleteAccountConfirm.trim()) return;
+              if (!isPassword && deleteAccountConfirm.trim().toUpperCase() !== 'DELETE') {
+                setDeleteAccountError('Type DELETE to confirm.');
+                return;
+              }
+              setDeletingAccount(true);
+              setDeleteAccountError(null);
+              try {
+                await ecosystemApi.deleteAccount(
+                  isPassword
+                    ? { currentPassword: deleteAccountConfirm }
+                    : { confirmPhrase: deleteAccountConfirm.trim() }
+                );
+                await deleteFirebaseAccountData();
+                setDeleteAccountModalOpen(false);
+                setDeleteAccountConfirm('');
+                await refreshAuthAndDevice();
+                notify('Account deleted permanently.', 'info');
+              } catch (err) {
+                setDeleteAccountError(err instanceof Error ? err.message : 'Unable to delete account.');
+              } finally {
+                setDeletingAccount(false);
+              }
+            }}
+            className="w-full max-w-md rounded-[var(--sx-radius-lg)] border border-[var(--sx-border-strong)] bg-[var(--sx-panel)] p-5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-[14.5px] font-semibold text-[var(--sx-danger)]">Delete ShreyX Account</h3>
+              <Button
+                type="button"
+                variant="icon"
+                size="sm"
+                aria-label="Close"
+                onClick={() => setDeleteAccountModalOpen(false)}
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+            <p className="mt-2.5 text-[12.5px] text-[var(--sx-text-secondary)]">
+              This permanently deletes{' '}
+              <strong className="font-medium text-[var(--sx-text-primary)]">{authState.account.email}</strong> and ends
+              all active sessions. Your local folders and device connections remain untouched.
+            </p>
+            {deleteAccountError && (
+              <p className="mt-2.5 rounded-[var(--sx-radius-sm)] border border-[var(--sx-danger)]/40 bg-[var(--sx-danger)]/10 px-2.5 py-1.5 text-[12px] text-[var(--sx-danger)]">
+                {deleteAccountError}
+              </p>
+            )}
+            <label className="mt-4 block space-y-1.5 text-[11.5px]">
+              <span className="text-[var(--sx-text-secondary)]">
+                {authState.account.authProvider === 'password'
+                  ? 'Enter your current password to confirm'
+                  : 'Type DELETE to confirm'}
+              </span>
+              <input
+                required
+                autoFocus
+                type={authState.account.authProvider === 'password' ? 'password' : 'text'}
+                value={deleteAccountConfirm}
+                onChange={(e) => setDeleteAccountConfirm(e.target.value)}
+                placeholder={authState.account.authProvider === 'password' ? 'Current password' : 'DELETE'}
+                className="h-9 w-full rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-subtle)] bg-[var(--sx-canvas)] px-3 text-[12.5px] text-[var(--sx-text-primary)] focus:border-[var(--sx-border-strong)] focus:outline-none"
+              />
+            </label>
+            <div className="mt-5 flex justify-end gap-2">
+              <Button
+                type="button"
+                variant="tertiary"
+                size="sm"
+                onClick={() => setDeleteAccountModalOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="danger"
+                size="sm"
+                disabled={
+                  deletingAccount ||
+                  (authState.account.authProvider === 'password'
+                    ? !deleteAccountConfirm
+                    : deleteAccountConfirm.trim().toUpperCase() !== 'DELETE')
+                }
+              >
+                {deletingAccount && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {deletingAccount ? 'Deleting...' : 'Delete account'}
+              </Button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Per-Project Settings Modal */}
       <ProjectSettingsModal

@@ -1097,18 +1097,43 @@ export class AuthService {
    * Deletes the ShreyX account and all its sessions/tokens.
    * Crucially, this NEVER deletes device-scoped connections (GitHub, device MCP servers) or local workspaces.
    */
-  deleteAccount(accountId: string, currentPassword: string): { ok: boolean } {
+  deleteAccount(
+    accountId: string,
+    confirmation: string | { currentPassword?: string; confirmPhrase?: string }
+  ): { ok: boolean } {
     const row = this.db.prepare('SELECT * FROM auth_users WHERE id = ?').get(accountId) as
       | Record<string, unknown>
       | undefined;
     if (!row) throw new AuthError('Account not found.', 404, 'ACCOUNT_NOT_FOUND');
 
-    if (!verifyPassword(currentPassword || '', String(row.password_salt), String(row.password_hash))) {
-      throw new AuthError('Current password is required to delete this account.', 401, 'INVALID_CREDENTIALS');
+    const currentPassword =
+      typeof confirmation === 'string' ? confirmation : String(confirmation?.currentPassword ?? '');
+    const confirmPhrase =
+      typeof confirmation === 'string' ? '' : String(confirmation?.confirmPhrase ?? '').trim();
+
+    const provider = String(row.auth_provider || 'password');
+    const accountEmail = String(row.email || '').trim().toLowerCase();
+
+    if (provider === 'password') {
+      if (!verifyPassword(currentPassword || '', String(row.password_salt), String(row.password_hash))) {
+        throw new AuthError('Current password is required to delete this account.', 401, 'INVALID_CREDENTIALS');
+      }
+    } else {
+      const phraseMatches =
+        confirmPhrase.toUpperCase() === 'DELETE' ||
+        (accountEmail.length > 0 && confirmPhrase.toLowerCase() === accountEmail);
+      const passwordMatches =
+        currentPassword.length > 0 &&
+        verifyPassword(currentPassword, String(row.password_salt), String(row.password_hash));
+      if (!phraseMatches && !passwordMatches) {
+        throw new AuthError('Type DELETE to confirm deleting this account.', 400, 'CONFIRMATION_REQUIRED');
+      }
     }
 
+    this.db.prepare('DELETE FROM auth_sessions WHERE account_id = ?').run(accountId);
+    this.db.prepare('DELETE FROM auth_verification_tokens WHERE account_id = ?').run(accountId);
     this.db.prepare('DELETE FROM auth_users WHERE id = ?').run(accountId);
-    this.audit('auth_account_deleted', 'success', { accountId });
+    this.audit('auth_account_deleted', 'success', { accountId, provider });
     return { ok: true };
   }
 }

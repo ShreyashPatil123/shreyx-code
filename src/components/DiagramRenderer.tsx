@@ -27,10 +27,26 @@ function loadMermaid() {
   return mermaidModulePromise;
 }
 
+// Serialize mermaid.initialize + mermaid.render calls so multiple diagrams on screen never race on global config
+let mermaidRenderQueue: Promise<void> = Promise.resolve();
+function enqueueMermaidRender<T>(task: () => Promise<T>): Promise<T> {
+  const next = mermaidRenderQueue.then(task, task);
+  mermaidRenderQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
 function getComputedToken(name: string, fallback: string): string {
   if (typeof window === 'undefined') return fallback;
   const val = window.getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   return val || fallback;
+}
+
+function isLightHexColor(color: string): boolean {
+  const lower = color.trim().toLowerCase();
+  return lower === '#ffffff' || lower === '#fff' || lower.startsWith('#f') || lower.startsWith('#e');
 }
 
 function triggerDownload(blob: Blob, filename: string): void {
@@ -63,8 +79,21 @@ export const DiagramRenderer: React.FC<DiagramRendererProps> = ({
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [themeRevision, setThemeRevision] = useState(0);
   const dragStartRef = useRef<{ x: number; y: number; ox: number; oy: number } | null>(null);
   const svgContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(() => {
+      setThemeRevision((n) => n + 1);
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'class'],
+    });
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -85,44 +114,104 @@ export const DiagramRenderer: React.FC<DiagramRendererProps> = ({
       try {
         const mod = await loadMermaid();
         const mermaid = mod.default;
-        const bg = getComputedToken('--sx-panel', '#1a1a1d');
-        const surface = getComputedToken('--sx-raised', '#222226');
-        const border = getComputedToken('--sx-border-strong', '#3d3d42');
-        const text = getComputedToken('--sx-text-primary', '#ececef');
-        const muted = getComputedToken('--sx-text-secondary', '#a1a1aa');
-        const accent = getComputedToken('--sx-info', '#60a5fa');
 
-        mermaid.initialize({
-          startOnLoad: false,
-          securityLevel: 'strict',
-          theme: 'base',
-          fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, sans-serif',
-          themeVariables: {
-            darkMode: bg.toLowerCase() !== '#ffffff' && !bg.toLowerCase().startsWith('#f'),
-            background: bg,
-            primaryColor: surface,
-            primaryTextColor: text,
-            primaryBorderColor: border,
-            lineColor: muted,
-            secondaryColor: bg,
-            tertiaryColor: surface,
-            noteBkgColor: surface,
-            noteTextColor: text,
-            noteBorderColor: border,
-            actorBkg: surface,
-            actorBorder: border,
-            actorTextColor: text,
-            signalColor: muted,
-            signalTextColor: text,
-            edgeLabelBackground: bg,
-            clusterBkg: bg,
-            clusterBorder: border,
-            accentColor: accent,
-          },
+        const svg = await enqueueMermaidRender(async () => {
+          const bg = getComputedToken('--sx-panel', '#151517');
+          const surface = getComputedToken('--sx-raised', '#1c1c1f');
+          const canvas = getComputedToken('--sx-canvas', '#111113');
+          const border = getComputedToken('--sx-border-strong', '#37373e');
+          const text = getComputedToken('--sx-text-primary', '#f3f3f5');
+          const muted = getComputedToken('--sx-text-secondary', '#a6a6ae');
+          const accent = getComputedToken('--sx-info', '#93c5fd');
+          const darkMode = !isLightHexColor(bg);
+
+          // Native SVG <text>/<tspan> labels (htmlLabels: false) survive strict XSS SVG sanitization
+          // (which strips <foreignObject>) and export cleanly to both SVG and PNG without canvas tainting.
+          mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: 'strict',
+            htmlLabels: false,
+            secure: ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'maxEdges', 'htmlLabels'],
+            theme: 'base',
+            fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+            flowchart: {
+              useMaxWidth: true,
+              curve: 'basis',
+              nodeSpacing: 36,
+              rankSpacing: 44,
+              padding: 14,
+            },
+            er: {
+              useMaxWidth: true,
+              layoutDirection: 'TB',
+              minEntityWidth: 110,
+              entityPadding: 14,
+            },
+            sequence: {
+              useMaxWidth: true,
+              actorMargin: 45,
+              boxMargin: 10,
+            },
+            themeVariables: {
+              darkMode,
+              background: bg,
+              mainBkg: surface,
+              primaryColor: surface,
+              primaryTextColor: text,
+              primaryBorderColor: border,
+              secondaryColor: canvas,
+              secondaryTextColor: text,
+              secondaryBorderColor: border,
+              tertiaryColor: surface,
+              tertiaryTextColor: text,
+              tertiaryBorderColor: border,
+              textColor: text,
+              nodeTextColor: text,
+              nodeBorder: border,
+              titleColor: text,
+              lineColor: muted,
+              defaultLinkColor: muted,
+              noteBkgColor: surface,
+              noteTextColor: text,
+              noteBorderColor: border,
+              actorBkg: surface,
+              actorBorder: border,
+              actorTextColor: text,
+              signalColor: muted,
+              signalTextColor: text,
+              edgeLabelBackground: bg,
+              clusterBkg: canvas,
+              clusterBorder: border,
+              attributeBackgroundColorOdd: surface,
+              attributeBackgroundColorEven: bg,
+              fontSize: '13px',
+              accentColor: accent,
+            },
+            themeCSS: `
+              text, tspan {
+                fill: ${text};
+                font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+              }
+              .nodeLabel, .label text, .label tspan, .cluster-label text, .cluster-label tspan,
+              .edgeLabel text, .edgeLabel tspan, .entityLabel, .relationshipLabel,
+              text.actor, text.actor > tspan, text.messageText, .titleText {
+                fill: ${text} !important;
+              }
+              .cluster-label text, .cluster-label tspan {
+                font-weight: 600;
+              }
+              .edgeLabel rect {
+                fill: ${bg} !important;
+                opacity: 0.92;
+              }
+            `,
+          });
+
+          const renderId = `sx_mmd_${uniqueId}_${Date.now()}`;
+          const result = await mermaid.render(renderId, source.trim());
+          return result.svg;
         });
 
-        const renderId = `sx_mmd_${uniqueId}_${Date.now()}`;
-        const { svg } = await mermaid.render(renderId, source.trim());
         if (cancelled) return;
         const safe = sanitizeSvg(svg);
         if (!safe) {
@@ -142,7 +231,7 @@ export const DiagramRenderer: React.FC<DiagramRendererProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [kind, source, uniqueId]);
+  }, [kind, source, uniqueId, themeRevision]);
 
   const safeFilenameBase = (title || 'diagram')
     .toLowerCase()
@@ -158,11 +247,25 @@ export const DiagramRenderer: React.FC<DiagramRendererProps> = ({
   const handleExportPng = () => {
     if (!renderedSvg) return;
     const svgEl = svgContainerRef.current?.querySelector('svg');
+    const vb = svgEl?.viewBox?.baseVal;
     const bbox = svgEl?.getBoundingClientRect();
-    const width = Math.max(640, Math.round((bbox?.width ?? 800) * 2));
-    const height = Math.max(360, Math.round((bbox?.height ?? 480) * 2));
+    const intrinsicWidth = vb && vb.width > 0 ? vb.width : bbox?.width ?? 960;
+    const intrinsicHeight = vb && vb.height > 0 ? vb.height : bbox?.height ?? 560;
+    const scale = 2;
+    const width = Math.max(640, Math.round(intrinsicWidth * scale));
+    const height = Math.max(360, Math.round(intrinsicHeight * scale));
 
-    const svgBlob = new Blob([renderedSvg], { type: 'image/svg+xml;charset=utf-8' });
+    // Ensure explicit pixel width/height on exported SVG root so Image rasterization never clips
+    let exportSvg = renderedSvg;
+    if (svgEl) {
+      const cloned = svgEl.cloneNode(true) as SVGSVGElement;
+      cloned.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+      cloned.setAttribute('width', String(Math.round(intrinsicWidth)));
+      cloned.setAttribute('height', String(Math.round(intrinsicHeight)));
+      exportSvg = new XMLSerializer().serializeToString(cloned);
+    }
+
+    const svgBlob = new Blob([exportSvg], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(svgBlob);
     const img = new Image();
     img.onload = () => {
@@ -171,7 +274,7 @@ export const DiagramRenderer: React.FC<DiagramRendererProps> = ({
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        ctx.fillStyle = getComputedToken('--sx-panel', '#1a1a1d');
+        ctx.fillStyle = getComputedToken('--sx-panel', '#151517');
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
         canvas.toBlob((pngBlob) => {
@@ -260,7 +363,7 @@ export const DiagramRenderer: React.FC<DiagramRendererProps> = ({
               </span>
               <button
                 type="button"
-                onClick={() => setZoom((z) => Math.min(2.5, Number((z + 0.15).toFixed(2))))}
+                onClick={() => setZoom((z) => Math.min(4, Number((z + 0.2).toFixed(2))))}
                 title="Zoom in"
                 aria-label="Zoom in"
                 className="inline-flex h-6 w-6 items-center justify-center rounded-[var(--sx-radius-xs)] text-[var(--sx-text-muted)] transition-colors hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)]"
@@ -361,7 +464,7 @@ export const DiagramRenderer: React.FC<DiagramRendererProps> = ({
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
           className={`overflow-hidden bg-[var(--sx-canvas)]/50 ${
-            expanded ? 'h-[460px]' : 'min-h-[180px] max-h-[340px]'
+            expanded ? 'h-[72vh] min-h-[480px]' : 'min-h-[260px] max-h-[540px]'
           } flex items-center justify-center p-4 select-none ${
             dragging ? 'cursor-grabbing' : 'cursor-grab'
           }`}
@@ -372,7 +475,9 @@ export const DiagramRenderer: React.FC<DiagramRendererProps> = ({
               transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
               transformOrigin: 'center center',
             }}
-            className="transition-transform duration-75 [&_svg]:max-h-[300px] [&_svg]:max-w-full"
+            className={`w-full flex items-center justify-center transition-transform duration-75 [&_svg]:h-auto [&_svg]:max-w-full ${
+              expanded ? '[&_svg]:max-h-[68vh]' : '[&_svg]:max-h-[490px]'
+            }`}
             // Safe: renderedSvg is always passed through sanitizeSvg() and Mermaid runs with securityLevel: 'strict'
             dangerouslySetInnerHTML={{ __html: renderedSvg }}
           />

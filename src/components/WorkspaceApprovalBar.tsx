@@ -1,20 +1,28 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
+  Copy,
+  Loader2,
   Lock,
   ShieldAlert,
   Terminal,
   X,
+  XCircle,
 } from 'lucide-react';
 import type { ApprovalRequest, ApprovalScopeMode } from '../core/types';
 import { computeNarrowPermissionScope } from '../core/permissionScope';
+import type { LiveCommandProgressEvent } from '../api/ecosystemClient';
 
 interface WorkspaceApprovalBarProps {
   pendingApprovals: ApprovalRequest[];
   recentSettledApproval?: ApprovalRequest | null;
+  activeCommand?: LiveCommandProgressEvent | null;
   onDismissSettled?: () => void;
+  onDismissCommand?: () => void;
   onResolveApproval: (
     approvalId: string,
     decision: 'approved' | 'denied',
@@ -26,8 +34,8 @@ const CATEGORY_LABELS: Record<string, string> = {
   destructive_filesystem: 'File deletion or overwrite',
   destructive_git: 'Git history mutation',
   remote_git_or_publish: 'Remote push or publish',
-  package_mutation: 'Package installation',
-  network_transfer: 'Network request',
+  package_mutation: 'Package modification',
+  network_transfer: 'External network request',
   database_or_infra: 'Database or infrastructure',
   inline_code_eval: 'Script evaluation',
   process_control: 'Process control',
@@ -48,21 +56,187 @@ const SETTLED_LABELS: Record<Exclude<ApprovalRequest['status'], 'pending'>, stri
   failed: 'Failed',
 };
 
+function formatElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`;
+}
+
 /**
- * Calm, Graphite-native permission prompt anchored directly above the composer.
- * Blends with ShreyX's surface palette instead of flashing yellow/amber borders on routine prompts.
- * Escalates visually only for genuinely critical or irreversible operations.
+ * Displays live streaming command execution progress (installs, builds, tests, approved commands,
+ * waiting-on-output states, elapsed timer, and live redacted stdout/stderr tail).
+ */
+const LiveCommandProgressCard: React.FC<{
+  commandState: LiveCommandProgressEvent;
+  onDismiss?: () => void;
+}> = ({ commandState, onDismiss }) => {
+  const [outputExpanded, setOutputExpanded] = useState(true);
+  const [tickNow, setTickNow] = useState(() => Date.now());
+  const outputRef = useRef<HTMLPreElement | null>(null);
+
+  const isActive = commandState.status === 'running' || commandState.status === 'waiting';
+
+  useEffect(() => {
+    if (!isActive) return;
+    const timer = window.setInterval(() => setTickNow(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [isActive]);
+
+  useEffect(() => {
+    if (outputRef.current) {
+      outputRef.current.scrollTop = outputRef.current.scrollHeight;
+    }
+  }, [commandState.outputTail, outputExpanded]);
+
+  const liveElapsedMs = useMemo(() => {
+    if (!isActive) return commandState.elapsedMs;
+    const started = Date.parse(commandState.startedAt);
+    if (!Number.isFinite(started)) return commandState.elapsedMs;
+    return Math.max(commandState.elapsedMs, tickNow - started);
+  }, [isActive, commandState.elapsedMs, commandState.startedAt, tickNow]);
+
+  const outputLines = useMemo(() => {
+    if (!commandState.outputTail) return [];
+    return commandState.outputTail
+      .replace(/\r/g, '\n')
+      .split('\n')
+      .filter((line, idx, arr) => line.length > 0 || idx < arr.length - 1)
+      .slice(-18);
+  }, [commandState.outputTail]);
+
+  const isWaiting = commandState.status === 'waiting';
+  const isCompleted = commandState.status === 'completed';
+  const isFailed = commandState.status === 'failed';
+
+  return (
+    <section
+      role="status"
+      aria-live="polite"
+      data-testid="live-command-progress"
+      className={`mb-2.5 overflow-hidden rounded-[var(--sx-radius-lg)] border bg-[var(--sx-panel)] transition-colors ${
+        isFailed
+          ? 'border-[var(--sx-danger)]/40'
+          : isCompleted
+            ? 'border-[var(--sx-success)]/35'
+            : 'border-[var(--sx-border-strong)]'
+      }`}
+      style={{ boxShadow: 'var(--sx-shadow-raised)' }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--sx-border-subtle)] bg-[var(--sx-composer)] px-3.5 py-2 text-[12px]">
+        <div className="flex min-w-0 items-center gap-2">
+          {isActive ? (
+            <Loader2
+              className={`h-3.5 w-3.5 shrink-0 animate-spin ${
+                isWaiting ? 'text-[var(--sx-warning)]' : 'text-[var(--sx-text-primary)]'
+              }`}
+              aria-hidden="true"
+            />
+          ) : isCompleted ? (
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--sx-success)]" aria-hidden="true" />
+          ) : (
+            <XCircle className="h-3.5 w-3.5 shrink-0 text-[var(--sx-danger)]" aria-hidden="true" />
+          )}
+          <span className="font-medium text-[var(--sx-text-primary)]">{commandState.phaseLabel}</span>
+          {isWaiting && (
+            <span className="inline-flex items-center gap-1 rounded-[var(--sx-radius-xs)] border border-[var(--sx-warning)]/30 bg-[var(--sx-warning)]/10 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--sx-warning)]">
+              <Clock className="h-2.5 w-2.5" aria-hidden="true" />
+              Waiting
+            </span>
+          )}
+          {!isActive && commandState.exitCode !== undefined && commandState.exitCode !== null && (
+            <span className="font-mono text-[11px] text-[var(--sx-text-muted)]">
+              exit {commandState.exitCode}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <span className="font-mono text-[11px] text-[var(--sx-text-muted)] tabular-nums">
+            {formatElapsed(liveElapsedMs)}
+          </span>
+          <button
+            type="button"
+            onClick={() => setOutputExpanded((v) => !v)}
+            className="inline-flex items-center gap-1 rounded-[var(--sx-radius-xs)] px-1.5 py-0.5 text-[11px] text-[var(--sx-text-muted)] transition-colors hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)]"
+          >
+            {outputExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+            <span>Output</span>
+          </button>
+          {!isActive && onDismiss && (
+            <button
+              type="button"
+              onClick={onDismiss}
+              aria-label="Dismiss command progress"
+              className="inline-flex h-5 w-5 items-center justify-center rounded-[var(--sx-radius-xs)] text-[var(--sx-text-muted)] hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)]"
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Indeterminate / status progress hairline */}
+      {isActive && (
+        <div className="h-[2px] w-full overflow-hidden bg-[var(--sx-border-subtle)]">
+          <div
+            className={`h-full w-1/3 animate-pulse rounded-full ${
+              isWaiting ? 'bg-[var(--sx-warning)]' : 'bg-[var(--sx-accent)]'
+            }`}
+            style={{ width: isWaiting ? '65%' : '45%', transition: 'width 400ms ease' }}
+          />
+        </div>
+      )}
+
+      <div className="space-y-1.5 px-3.5 py-2">
+        <div className="flex items-start gap-2 font-mono text-[11.5px] text-[var(--sx-text-secondary)]">
+          <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--sx-text-muted)]" aria-hidden="true" />
+          <span className="break-all leading-relaxed text-[var(--sx-text-primary)]">$ {commandState.command}</span>
+        </div>
+
+        {outputExpanded && (
+          <pre
+            ref={outputRef}
+            className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-subtle)] bg-[var(--sx-code-bg)] px-2.5 py-2 font-mono text-[11px] leading-[1.45] text-[var(--sx-text-secondary)]"
+          >
+            {outputLines.length > 0
+              ? outputLines.join('\n')
+              : isActive
+                ? 'Starting process and waiting for terminal output...'
+                : '(no output)'}
+          </pre>
+        )}
+      </div>
+    </section>
+  );
+};
+
+/**
+ * Calm, Graphite-native permission prompt + live command progress dock anchored directly above the composer.
+ * Displays the complete multi-line command cleanly without horizontal clipping, separates metadata and action
+ * controls cleanly, and transitions straight into live command progress once approved.
  */
 export const WorkspaceApprovalBar: React.FC<WorkspaceApprovalBarProps> = ({
   pendingApprovals,
   recentSettledApproval = null,
+  activeCommand = null,
   onDismissSettled,
+  onDismissCommand,
   onResolveApproval,
 }) => {
   const [resolvingMode, setResolvingMode] = useState<'denied' | 'once' | 'always_scoped' | null>(null);
   const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  // If a command is actively running (including an approved command!), always show its live progress card
+  const showLiveCommandCard = Boolean(
+    activeCommand && (activeCommand.status === 'running' || activeCommand.status === 'waiting')
+  );
 
   if (pendingApprovals.length === 0) {
+    if (activeCommand) {
+      return <LiveCommandProgressCard commandState={activeCommand} onDismiss={onDismissCommand} />;
+    }
     if (!recentSettledApproval || recentSettledApproval.status === 'pending') return null;
     const settledLabel = SETTLED_LABELS[recentSettledApproval.status];
     return (
@@ -92,6 +266,11 @@ export const WorkspaceApprovalBar: React.FC<WorkspaceApprovalBarProps> = ({
         )}
       </div>
     );
+  }
+
+  // While the user just clicked Approve and the command is actively executing via SSE, show live progress immediately!
+  if (showLiveCommandCard && activeCommand && resolvingMode && resolvingMode !== 'denied') {
+    return <LiveCommandProgressCard commandState={activeCommand} onDismiss={onDismissCommand} />;
   }
 
   const current = pendingApprovals[0];
@@ -146,6 +325,13 @@ export const WorkspaceApprovalBar: React.FC<WorkspaceApprovalBarProps> = ({
 
   const isBusy = resolvingMode !== null;
 
+  const handleCopyCommand = () => {
+    if (!commandText || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    void navigator.clipboard.writeText(commandText);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1400);
+  };
+
   const handleDecision = async (
     decision: 'approved' | 'denied',
     scopeMode: ApprovalScopeMode = 'once'
@@ -167,19 +353,19 @@ export const WorkspaceApprovalBar: React.FC<WorkspaceApprovalBarProps> = ({
       aria-live="assertive"
       data-testid="workspace-approval-bar"
       className={`mb-2.5 overflow-hidden rounded-[var(--sx-radius-xl)] border bg-[var(--sx-panel)] transition-colors ${
-        isCritical ? 'border-[var(--sx-danger)]/45' : 'border-[var(--sx-border-strong)]'
+        isCritical ? 'border-[var(--sx-danger)]/50' : 'border-[var(--sx-border-strong)]'
       }`}
       style={{ boxShadow: 'var(--sx-shadow-raised)' }}
     >
-      {/* Clean native header — subtle typography hierarchy, no yellow/amber slab */}
+      {/* Header strip: clear action title, subtle risk indicator, queue counter, details toggle */}
       <div
-        className={`flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-[12px] ${
+        className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 text-[12px] ${
           isCritical
             ? 'border-[var(--sx-danger)]/20 bg-[var(--sx-danger-surface)]'
             : 'border-[var(--sx-border-subtle)] bg-[var(--sx-composer)]'
         }`}
       >
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <span
             className={`inline-flex items-center gap-1.5 font-semibold ${
               isCritical ? 'text-[var(--sx-danger)]' : 'text-[var(--sx-text-primary)]'
@@ -192,21 +378,19 @@ export const WorkspaceApprovalBar: React.FC<WorkspaceApprovalBarProps> = ({
             )}
             <span>{categoryLabel}</span>
           </span>
-          <span aria-hidden="true" className="text-[var(--sx-text-muted)]">·</span>
           <span
-            className={
+            className={`inline-flex items-center rounded-[var(--sx-radius-xs)] px-1.5 py-0.5 text-[11px] font-medium ${
               isCritical
-                ? 'font-medium text-[var(--sx-danger)]'
+                ? 'bg-[var(--sx-danger)]/15 text-[var(--sx-danger)]'
                 : current.riskLevel === 'high'
-                  ? 'font-medium text-[var(--sx-warning)]'
-                  : 'text-[var(--sx-text-secondary)]'
-            }
+                  ? 'bg-[var(--sx-warning)]/12 text-[var(--sx-warning)]'
+                  : 'bg-[var(--sx-surface)] text-[var(--sx-text-secondary)]'
+            }`}
           >
             {RISK_LABELS[current.riskLevel]}
           </span>
-          <span aria-hidden="true" className="text-[var(--sx-text-muted)]">·</span>
-          <span className="text-[var(--sx-text-muted)]">
-            {reversible ? 'Reversible' : 'Not reversible'}
+          <span className="text-[11.5px] text-[var(--sx-text-muted)]">
+            {reversible ? 'Reversible' : 'Irreversible'}
           </span>
         </div>
 
@@ -220,7 +404,7 @@ export const WorkspaceApprovalBar: React.FC<WorkspaceApprovalBarProps> = ({
             type="button"
             onClick={() => setDetailsExpanded((v) => !v)}
             aria-expanded={detailsExpanded}
-            className="inline-flex items-center gap-1 whitespace-nowrap rounded-[var(--sx-radius-xs)] px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--sx-text-muted)] transition-colors hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)]"
+            className="inline-flex items-center gap-1 whitespace-nowrap rounded-[var(--sx-radius-xs)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--sx-text-muted)] transition-colors hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)]"
           >
             {detailsExpanded ? (
               <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -232,34 +416,54 @@ export const WorkspaceApprovalBar: React.FC<WorkspaceApprovalBarProps> = ({
         </div>
       </div>
 
-      {/* Essential target + reason + compact action row */}
-      <div className="flex flex-col gap-2.5 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0 flex-1 space-y-1">
-          {commandText ? (
-            <div className="flex items-center gap-2 overflow-x-auto rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-subtle)] bg-[var(--sx-code-bg)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--sx-text-primary)]">
-              <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--sx-text-muted)]" aria-hidden="true" />
-              <span className="select-all whitespace-nowrap">$ {commandText}</span>
-            </div>
-          ) : (
-            <div className="truncate text-[12.5px] font-medium text-[var(--sx-text-primary)]">
-              {current.summary}
-            </div>
-          )}
+      {/* Body: full wrapped multi-line command block (never awkwardly clipped!) + plain-English reason */}
+      <div className="space-y-2.5 px-4 py-3">
+        {commandText ? (
+          <div className="group relative flex items-start gap-2.5 rounded-[var(--sx-radius-md)] border border-[var(--sx-border-subtle)] bg-[var(--sx-code-bg)] px-3 py-2.5 font-mono text-[12px] text-[var(--sx-text-primary)]">
+            <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--sx-text-muted)]" aria-hidden="true" />
+            <code className="min-w-0 flex-1 select-all whitespace-pre-wrap break-all leading-relaxed">
+              $ {commandText}
+            </code>
+            <button
+              type="button"
+              onClick={handleCopyCommand}
+              title={copied ? 'Copied' : 'Copy command'}
+              aria-label="Copy command"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--sx-radius-xs)] text-[var(--sx-text-muted)] transition-colors hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)]"
+            >
+              {copied ? <Check className="h-3.5 w-3.5 text-[var(--sx-success)]" /> : <Copy className="h-3.5 w-3.5" />}
+            </button>
+          </div>
+        ) : (
+          <div className="text-[13px] font-medium text-[var(--sx-text-primary)]">
+            {current.summary}
+          </div>
+        )}
 
-          {reasonText && (
-            <p className="text-[12px] leading-snug text-[var(--sx-text-secondary)]">
-              {reasonText}
-            </p>
-          )}
-        </div>
+        {reasonText && (
+          <p className="text-[12px] leading-relaxed text-[var(--sx-text-secondary)]">
+            {reasonText}
+          </p>
+        )}
+      </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:flex-nowrap">
+      {/* Dedicated clean footer action row — never collides with command text */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--sx-border-subtle)] bg-[var(--sx-surface)]/40 px-4 py-2.5">
+        <span className="min-w-0 truncate text-[11.5px] text-[var(--sx-text-muted)]" title={scopeLabel}>
+          {isBusy && resolvingMode !== 'denied'
+            ? 'Starting command — streaming output shortly...'
+            : allowAlwaysEligible
+              ? scopeLabel
+              : 'Requires explicit confirmation each time'}
+        </span>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={isBusy}
             onClick={() => void handleDecision('denied')}
             data-testid="approval-deny-btn"
-            className="inline-flex h-7.5 items-center gap-1 whitespace-nowrap shrink-0 rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-strong)] bg-[var(--sx-raised)] px-2.5 text-[12px] font-medium text-[var(--sx-text-primary)] transition-colors hover:bg-[var(--sx-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sx-border-strong)] disabled:opacity-50"
+            className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-strong)] bg-[var(--sx-raised)] px-3 text-[12px] font-medium text-[var(--sx-text-primary)] transition-colors hover:bg-[var(--sx-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sx-border-strong)] disabled:opacity-50"
           >
             <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>{resolvingMode === 'denied' ? 'Denying...' : 'Deny'}</span>
@@ -272,9 +476,10 @@ export const WorkspaceApprovalBar: React.FC<WorkspaceApprovalBarProps> = ({
               onClick={() => void handleDecision('approved', 'always_scoped')}
               title={scopeLabel}
               data-testid="approval-always-btn"
-              className="inline-flex h-7.5 items-center gap-1 whitespace-nowrap shrink-0 rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-strong)] bg-[var(--sx-panel)] px-2.5 text-[12px] font-medium text-[var(--sx-text-secondary)] transition-colors hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sx-border-strong)] disabled:opacity-50"
+              className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-strong)] bg-[var(--sx-panel)] px-3 text-[12px] font-medium text-[var(--sx-text-secondary)] transition-colors hover:bg-[var(--sx-hover)] hover:text-[var(--sx-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sx-border-strong)] disabled:opacity-50"
             >
-              <span>{resolvingMode === 'always_scoped' ? 'Saving...' : 'Always allow'}</span>
+              {resolvingMode === 'always_scoped' && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+              <span>{resolvingMode === 'always_scoped' ? 'Running...' : 'Always allow'}</span>
             </button>
           )}
 
@@ -283,14 +488,18 @@ export const WorkspaceApprovalBar: React.FC<WorkspaceApprovalBarProps> = ({
             disabled={isBusy}
             onClick={() => void handleDecision('approved', 'once')}
             data-testid="approval-once-btn"
-            className={`inline-flex h-7.5 items-center gap-1 whitespace-nowrap shrink-0 rounded-[var(--sx-radius-sm)] px-3 text-[12px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 disabled:opacity-50 ${
+            className={`inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-[var(--sx-radius-sm)] px-3.5 text-[12px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 disabled:opacity-50 ${
               isCritical
                 ? 'bg-[var(--sx-danger)] text-white hover:opacity-90 focus-visible:ring-[var(--sx-danger)]'
                 : 'bg-[var(--sx-accent)] text-[var(--sx-accent-ink)] hover:bg-[var(--sx-accent-hover)] focus-visible:ring-[var(--sx-accent)]'
             }`}
           >
-            <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>{resolvingMode === 'once' ? 'Running...' : 'Allow once'}</span>
+            {resolvingMode === 'once' ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+            ) : (
+              <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span>{resolvingMode === 'once' ? 'Starting...' : 'Approve & Run'}</span>
           </button>
         </div>
       </div>
@@ -299,7 +508,7 @@ export const WorkspaceApprovalBar: React.FC<WorkspaceApprovalBarProps> = ({
       {detailsExpanded && (
         <div
           data-testid="approval-details-panel"
-          className="border-t border-[var(--sx-border-subtle)] bg-[var(--sx-canvas)]/70 px-3.5 py-2.5 text-[11.5px] text-[var(--sx-text-secondary)]"
+          className="border-t border-[var(--sx-border-subtle)] bg-[var(--sx-canvas)]/70 px-4 py-2.5 text-[11.5px] text-[var(--sx-text-secondary)]"
         >
           <dl className="grid grid-cols-1 gap-x-4 gap-y-1.5 sm:grid-cols-2">
             <div>
@@ -323,7 +532,7 @@ export const WorkspaceApprovalBar: React.FC<WorkspaceApprovalBarProps> = ({
             {derived.parsedArgs.length > 0 && (
               <div className="sm:col-span-2">
                 <dt className="text-[11px] font-medium text-[var(--sx-text-muted)]">Arguments</dt>
-                <dd className="font-mono text-[var(--sx-text-primary)]">
+                <dd className="break-all font-mono text-[var(--sx-text-primary)]">
                   {derived.parsedArgs.join(' ')}
                 </dd>
               </div>

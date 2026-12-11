@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { createServer as createViteServer } from 'vite';
@@ -10,6 +11,7 @@ import { selectModelForTask } from './src/core/router';
 import {
   getSandboxDisclosure,
   isSensitiveFilePath,
+  redactSecrets,
   resolveProjectPath,
   validateProviderBaseUrl,
 } from './src/core/sandbox';
@@ -17,6 +19,12 @@ import { ToolEngine } from './src/core/toolEngine';
 import { AgentCore, type AgentEvent } from './src/core/agentCore';
 import { SubagentOrchestrator } from './src/core/orchestrator';
 import { discoverMultiFolderContext } from './src/core/contextEngine';
+import {
+  previewServerManager,
+  rewritePreviewHtml,
+  rewritePreviewJs,
+  validatePreviewPort,
+} from './src/core/previewManager';
 import {
   createGitCheckpoint,
   createGitWorktree,
@@ -48,14 +56,16 @@ import {
   normalizeDebugSource,
 } from './src/core/debugLogger';
 import { WebResearchService } from './src/core/research/webResearchService';
-import type {
-  AgentRole,
-  ApprovalScopeMode,
-  ArtifactReviewAction,
-  ModelDefinition,
-  ProviderLocality,
-  ProviderProtocol,
-  RoutingMode,
+import { enrichProject } from './src/core/projectService';
+import {
+  NO_PROJECT_WORKSPACE_ID,
+  type AgentRole,
+  type ApprovalScopeMode,
+  type ArtifactReviewAction,
+  type ModelDefinition,
+  type ProviderLocality,
+  type ProviderProtocol,
+  type RoutingMode,
 } from './src/core/types';
 
 function readCliFlag(name: string): string | undefined {
@@ -525,54 +535,141 @@ async function startServer() {
   });
 
   // ---- Universal Model Provider Manager ----
+  const ALLOWED_PROTOCOLS = new Set<ProviderProtocol>([
+    'gemini',
+    'openai-compatible',
+    'anthropic-compatible',
+    'ollama',
+    'custom-http',
+  ]);
+  const ALLOWED_LOCALITIES = new Set<ProviderLocality>(['local', 'cloud']);
+
+  const enrichProviderWithMask = (provider: ReturnType<typeof db.getProvider>) => {
+    if (!provider) return provider;
+    const meta = vault.getMetadata(provider.id);
+    return {
+      ...provider,
+      maskedCredential: meta?.maskedCredential ?? null,
+    };
+  };
+
   app.get('/api/providers', (_req, res) => {
-    res.json({ providers: db.listProviders() });
+    res.json({ providers: db.listProviders().map((p) => enrichProviderWithMask(p)) });
   });
 
-  app.post('/api/providers', (req, res) => {
+  app.post('/api/providers', async (req, res) => {
     try {
-      const { name, vendor, protocol, locality, baseUrl, apiKeyEnvVar, enabled } = req.body ?? {};
-      if (!name || !protocol || !locality || !baseUrl) {
-        res.status(400).json({ error: 'name, protocol, locality, and baseUrl are required.' });
+      const { name, vendor, protocol, locality, baseUrl, apiKeyEnvVar, apiKey, modelId, autoTest, enabled } =
+        req.body ?? {};
+      const cleanName = typeof name === 'string' ? name.trim() : '';
+      const cleanBaseUrl = typeof baseUrl === 'string' ? baseUrl.trim() : '';
+      const normalizedProtocol = (protocol === 'anthropic' ? 'anthropic-compatible' : protocol) as ProviderProtocol;
+      const normalizedLocality = locality as ProviderLocality;
+
+      if (!cleanName || !cleanBaseUrl || !ALLOWED_PROTOCOLS.has(normalizedProtocol) || !ALLOWED_LOCALITIES.has(normalizedLocality)) {
+        res.status(400).json({ error: 'Valid name, protocol, locality, and baseUrl are required.' });
         return;
       }
-      validateProviderBaseUrl(String(baseUrl), locality as ProviderLocality);
+      validateProviderBaseUrl(cleanBaseUrl, normalizedLocality);
 
       const safeEnvVar =
         apiKeyEnvVar && typeof apiKeyEnvVar === 'string' && apiKeyEnvVar.trim()
           ? apiKeyEnvVar.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '')
           : null;
 
-      const provider = db.createProvider({
-        name: String(name),
-        vendor: String(vendor ?? name),
-        protocol: protocol as ProviderProtocol,
-        locality: locality as ProviderLocality,
-        baseUrl: String(baseUrl),
-        apiKeyEnvVar: locality === 'local' ? null : safeEnvVar,
+      let provider = db.createProvider({
+        name: cleanName,
+        vendor: typeof vendor === 'string' && vendor.trim() ? vendor.trim() : cleanName,
+        protocol: normalizedProtocol,
+        locality: normalizedLocality,
+        baseUrl: cleanBaseUrl,
+        apiKeyEnvVar: normalizedLocality === 'local' ? null : safeEnvVar,
         enabled: enabled !== false,
       });
-      res.status(201).json({ provider });
+
+      const cleanApiKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+      if (cleanApiKey && normalizedLocality === 'cloud') {
+        vault.setSecret({
+          providerId: provider.id,
+          secret: cleanApiKey,
+          authMethod: 'manual_api_key',
+        });
+        provider = db.getProvider(provider.id) ?? provider;
+      }
+
+      const cleanModelId = typeof modelId === 'string' ? modelId.trim() : '';
+      if (cleanModelId) {
+        const manualModel: ModelDefinition = {
+          id: `mdl_${crypto.randomBytes(6).toString('hex')}`,
+          providerId: provider.id,
+          modelId: cleanModelId,
+          displayName: cleanModelId,
+          capabilities: {
+            toolCalling: true,
+            structuredOutput: true,
+            streaming: true,
+            vision: /vision|4o|4\.1|claude|gemini|vl/i.test(cleanModelId),
+            reasoning: /o1|o3|o4|r1|reasoner|thinking|qwen3|kimi/i.test(cleanModelId),
+            parallelToolCalls: true,
+            contextLength: 128000,
+          },
+          costPer1kInputUsd: normalizedLocality === 'local' ? 0 : undefined,
+          costPer1kOutputUsd: normalizedLocality === 'local' ? 0 : undefined,
+          codingScore: 84,
+          toolReliability: 85,
+          isManual: true,
+          enabled: true,
+        };
+        db.upsertModel(manualModel);
+        provider = db.getProvider(provider.id) ?? provider;
+      }
+
+      let testResult: Awaited<ReturnType<typeof registry.testProvider>>['result'] | null = null;
+      if (autoTest !== false && (normalizedLocality === 'local' || provider.credentialConfigured)) {
+        try {
+          const outcome = await registry.testProvider(provider.id);
+          provider = outcome.provider;
+          testResult = outcome.result;
+        } catch (testErr) {
+          testResult = {
+            ok: false,
+            latencyMs: 0,
+            discoveredModels: [],
+            error: redactSecrets(testErr instanceof Error ? testErr.message : 'Connection test failed.'),
+          };
+        }
+      }
+
+      res.status(201).json({ provider: enrichProviderWithMask(provider), testResult });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create provider.' });
+      res.status(400).json({ error: redactSecrets(err instanceof Error ? err.message : 'Unable to create provider.') });
     }
   });
 
-  app.patch('/api/providers/:id', (req, res) => {
+  app.patch('/api/providers/:id', async (req, res) => {
     try {
       const existing = db.getProvider(req.params.id);
       if (!existing) {
         res.status(404).json({ error: 'Provider not found.' });
         return;
       }
+      const rawProtocol = req.body?.protocol === 'anthropic' ? 'anthropic-compatible' : req.body?.protocol;
+      if (rawProtocol !== undefined && !ALLOWED_PROTOCOLS.has(rawProtocol as ProviderProtocol)) {
+        res.status(400).json({ error: 'Invalid provider protocol.' });
+        return;
+      }
       const nextLocality = (req.body?.locality ?? existing.locality) as ProviderLocality;
-      const nextBaseUrl = String(req.body?.baseUrl ?? existing.baseUrl);
+      if (!ALLOWED_LOCALITIES.has(nextLocality)) {
+        res.status(400).json({ error: 'Invalid provider locality.' });
+        return;
+      }
+      const nextBaseUrl = String(req.body?.baseUrl ?? existing.baseUrl).trim();
       validateProviderBaseUrl(nextBaseUrl, nextLocality);
 
-      const updated = db.updateProvider(req.params.id, {
-        name: req.body?.name,
-        vendor: req.body?.vendor,
-        protocol: req.body?.protocol,
+      let updated = db.updateProvider(req.params.id, {
+        name: typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim() : undefined,
+        vendor: typeof req.body?.vendor === 'string' && req.body.vendor.trim() ? req.body.vendor.trim() : undefined,
+        protocol: rawProtocol as ProviderProtocol | undefined,
         locality: nextLocality,
         baseUrl: nextBaseUrl,
         apiKeyEnvVar:
@@ -583,9 +680,40 @@ async function startServer() {
               : existing.apiKeyEnvVar,
         enabled: req.body?.enabled,
       });
-      res.json({ provider: updated });
+
+      let keyUpdated = false;
+      if (req.body?.clearApiKey === true || nextLocality === 'local') {
+        vault.deleteSecret(req.params.id);
+        updated = db.getProvider(req.params.id);
+      } else if (nextLocality === 'cloud' && typeof req.body?.apiKey === 'string' && req.body.apiKey.trim()) {
+        vault.setSecret({
+          providerId: req.params.id,
+          secret: req.body.apiKey.trim(),
+          authMethod: 'manual_api_key',
+        });
+        keyUpdated = true;
+        updated = db.getProvider(req.params.id);
+      }
+
+      let testResult: Awaited<ReturnType<typeof registry.testProvider>>['result'] | null = null;
+      if (keyUpdated && req.body?.autoTest !== false && updated) {
+        try {
+          const outcome = await registry.testProvider(updated.id);
+          updated = outcome.provider;
+          testResult = outcome.result;
+        } catch (testErr) {
+          testResult = {
+            ok: false,
+            latencyMs: 0,
+            discoveredModels: [],
+            error: redactSecrets(testErr instanceof Error ? testErr.message : 'Connection test failed.'),
+          };
+        }
+      }
+
+      res.json({ provider: enrichProviderWithMask(updated), testResult });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update provider.' });
+      res.status(400).json({ error: redactSecrets(err instanceof Error ? err.message : 'Unable to update provider.') });
     }
   });
 
@@ -595,13 +723,14 @@ async function startServer() {
       res.status(404).json({ error: 'Provider not found.' });
       return;
     }
+    vault.deleteSecret(req.params.id);
     res.json({ ok: true });
   });
 
   app.post('/api/providers/:id/test', async (req, res) => {
     try {
       const outcome = await registry.testProvider(req.params.id);
-      res.json(outcome);
+      res.json({ ...outcome, provider: enrichProviderWithMask(outcome.provider) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Provider test failed.' });
     }
@@ -883,16 +1012,28 @@ async function startServer() {
 
   app.post('/api/sessions', async (req, res) => {
     try {
-      const { projectId, title, mode, routingMode, executionTarget } = req.body ?? {};
-      const targetProject = projectId ? db.getProject(String(projectId)) : db.listProjects()[0];
+      const { projectId, noProject, title, mode, routingMode, executionTarget } = req.body ?? {};
+      const useNoProject =
+        noProject === true ||
+        projectId === NO_PROJECT_WORKSPACE_ID ||
+        (!projectId && db.listProjects().length === 0);
+
+      const targetProject = useNoProject
+        ? db.ensureNoProjectWorkspace()
+        : projectId
+          ? db.getProject(String(projectId))
+          : db.listProjects()[0];
+
       if (!targetProject) {
         res.status(404).json({ error: 'Project not found.' });
         return;
       }
 
+      const isScratchpad = targetProject.id === NO_PROJECT_WORKSPACE_ID;
       const desiredTarget: 'local' | 'worktree' =
-        executionTarget === 'worktree' ||
-        (executionTarget === undefined && targetProject.settings?.defaultExecutionTarget === 'worktree')
+        !isScratchpad &&
+        (executionTarget === 'worktree' ||
+          (executionTarget === undefined && targetProject.settings?.defaultExecutionTarget === 'worktree'))
           ? 'worktree'
           : 'local';
 
@@ -922,7 +1063,7 @@ async function startServer() {
 
       const session = db.createSession({
         projectId: targetProject.id,
-        title: String(title ?? 'New Engineering Session'),
+        title: String(title ?? (isScratchpad ? 'Direct Chat' : 'New Engineering Session')),
         mode: effectiveMode,
         routingMode: (routingMode as RoutingMode | undefined) ?? targetProject.settings?.routingModeOverride ?? undefined,
         executionTarget: finalTarget,
@@ -964,6 +1105,30 @@ async function startServer() {
       return;
     }
     res.json({ session: updated });
+  });
+
+  app.patch('/api/sessions/:id/project', async (req, res) => {
+    try {
+      const targetProjectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+      if (!targetProjectId || targetProjectId === NO_PROJECT_WORKSPACE_ID) {
+        res.status(400).json({ error: 'A valid target projectId is required.' });
+        return;
+      }
+      const targetProject = db.getProject(targetProjectId);
+      if (!targetProject) {
+        res.status(404).json({ error: 'Target project not found.' });
+        return;
+      }
+      const updated = db.reassignSessionProject(req.params.id, targetProjectId);
+      if (!updated) {
+        res.status(404).json({ error: 'Session not found.' });
+        return;
+      }
+      const enriched = await enrichProject(db, targetProject);
+      res.json({ session: updated, project: enriched });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to switch session project.' });
+    }
   });
 
   app.delete('/api/sessions/:id', (req, res) => {
@@ -1010,17 +1175,26 @@ async function startServer() {
 
   app.post('/api/sessions/:id/run', async (req, res) => {
     const sessionId = req.params.id;
-    const { prompt, mode, role, modelOverrideId, reasoningEffort } = req.body ?? {};
-    if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
-      res.status(400).json({ error: 'A non-empty engineering prompt is required.' });
-      return;
-    }
-    if (!db.getSession(sessionId)) {
+    const { prompt, mode, role, modelOverrideId, reasoningEffort, resumeFromCheckpoint } = req.body ?? {};
+    const session = db.getSession(sessionId);
+    if (!session) {
       res.status(404).json({ error: 'Session not found.' });
       return;
     }
     if (agentCore.isRunning(sessionId)) {
       res.status(409).json({ error: 'Session is already running. Pause, redirect, or cancel it first.' });
+      return;
+    }
+
+    const isResume = Boolean(resumeFromCheckpoint);
+    let effectivePrompt = typeof prompt === 'string' ? prompt.trim() : '';
+    if (!effectivePrompt && isResume) {
+      const priorMsgs = db.listMessages(sessionId);
+      const lastUser = [...priorMsgs].reverse().find((m) => m.role === 'user' && m.content.trim().length > 0);
+      effectivePrompt = lastUser?.content.trim() || 'Continue from where execution stopped.';
+    }
+    if (!effectivePrompt) {
+      res.status(400).json({ error: 'A non-empty engineering prompt is required.' });
       return;
     }
 
@@ -1030,11 +1204,12 @@ async function startServer() {
         : 'auto';
 
     // Start asynchronously so SSE/polling captures every live phase immediately
-    void agentCore.runTurn(sessionId, prompt.trim(), {
+    void agentCore.runTurn(sessionId, effectivePrompt, {
       mode: mode === 'plan_only' ? 'plan_only' : 'autonomous',
       role: (role as AgentRole) ?? 'orchestrator',
       modelOverrideId: modelOverrideId ?? null,
       reasoningEffort: validEffort,
+      resumeFromCheckpoint: isResume,
     });
 
     res.status(202).json({ ok: true, sessionId, status: 'started' });
@@ -1059,6 +1234,206 @@ async function startServer() {
       return;
     }
     res.json({ ok: agentCore.redirectRun(req.params.id, instruction.trim()) });
+  });
+
+  // ---- Managed In-App Browser Preview Server & Loopback Reverse Proxy ----
+  app.get('/api/sessions/:id/preview', (req, res) => {
+    const session = db.getSession(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found.' });
+      return;
+    }
+    const managed = previewServerManager.getStatus(req.params.id);
+    const snapshot = agentCore.getLiveSnapshot(req.params.id);
+    res.json({ preview: managed ?? snapshot.browserPreview ?? null });
+  });
+
+  app.post('/api/sessions/:id/preview/stop', (req, res) => {
+    const session = db.getSession(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found.' });
+      return;
+    }
+    const stopped = previewServerManager.stopSession(req.params.id);
+    const current = agentCore.getLiveSnapshot(req.params.id).browserPreview;
+    if (current) {
+      const updated = { ...current, status: 'stopped' as const };
+      agentCore.emit('agent_event', {
+        sessionId: req.params.id,
+        type: 'browser_preview',
+        phase: 'idle',
+        payload: updated,
+        timestamp: new Date().toISOString(),
+      });
+    }
+    res.json({ ok: true, stopped });
+  });
+
+  // Strictly loopback-only reverse proxy (127.0.0.1:<port>) for rendering user project dev servers in BrowserPreviewPane.
+  // Protected by createApiAuthMiddleware above; blocks port 3000 and privileged ports to prevent self-looping or SSRF.
+  app.use('/api/preview-proxy/:port', (req, res) => {
+    const targetPort = validatePreviewPort(req.params.port);
+    if (!targetPort) {
+      res.status(400).json({ error: 'Invalid preview port. Must be an unprivileged port between 1024 and 65535 (excluding 3000).' });
+      return;
+    }
+    const subPath = req.url && req.url.startsWith('/') ? req.url : `/${req.url || ''}`;
+    const proxyPrefix = `/api/preview-proxy/${targetPort}`;
+
+    // Build clean forwarded headers (strip hop-by-hop headers & accept-encoding so HTML/JS rewriting works cleanly)
+    const forwardHeaders: http.OutgoingHttpHeaders = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      const lower = k.toLowerCase();
+      if (
+        lower === 'host' ||
+        lower === 'connection' ||
+        lower === 'keep-alive' ||
+        lower === 'transfer-encoding' ||
+        lower === 'accept-encoding' ||
+        lower === 'cookie' ||
+        lower === 'authorization'
+      ) {
+        continue;
+      }
+      if (v !== undefined) {
+        forwardHeaders[lower] = v;
+      }
+    }
+    forwardHeaders['host'] = `127.0.0.1:${targetPort}`;
+    forwardHeaders['accept-encoding'] = 'identity';
+
+    let serializedBody: Buffer | null = null;
+    if (
+      req.method !== 'GET' &&
+      req.method !== 'HEAD' &&
+      req.readableEnded &&
+      req.body !== undefined
+    ) {
+      if (Buffer.isBuffer(req.body)) {
+        serializedBody = req.body;
+      } else if (typeof req.body === 'string') {
+        serializedBody = Buffer.from(req.body, 'utf8');
+      } else if (typeof req.body === 'object' && Object.keys(req.body as Record<string, unknown>).length > 0) {
+        serializedBody = Buffer.from(JSON.stringify(req.body), 'utf8');
+      }
+      if (serializedBody) {
+        forwardHeaders['content-length'] = String(serializedBody.byteLength);
+      } else {
+        delete forwardHeaders['content-length'];
+      }
+    }
+
+    const proxyReq = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: targetPort,
+        method: req.method,
+        path: subPath,
+        headers: forwardHeaders,
+        timeout: 25_000,
+      },
+      (proxyRes) => {
+        const statusCode = proxyRes.statusCode ?? 200;
+        const contentType = String(proxyRes.headers['content-type'] ?? '').toLowerCase();
+        const isHtml = contentType.includes('text/html');
+        const isJs =
+          contentType.includes('javascript') ||
+          contentType.includes('ecmascript') ||
+          /\.(m?js|ts|tsx|jsx)(\?|$)/i.test(subPath);
+
+        // Copy safe response headers, rewriting relative redirects and removing iframe blockers
+        const outHeaders: Record<string, string | string[]> = {};
+        for (const [k, v] of Object.entries(proxyRes.headers)) {
+          if (v === undefined) continue;
+          const lower = k.toLowerCase();
+          if (
+            lower === 'x-frame-options' ||
+            lower === 'content-security-policy' ||
+            lower === 'transfer-encoding' ||
+            lower === 'connection' ||
+            lower === 'content-encoding'
+          ) {
+            continue;
+          }
+          if (lower === 'location' && typeof v === 'string') {
+            if (v.startsWith('/') && !v.startsWith('//') && !v.startsWith(proxyPrefix)) {
+              outHeaders[k] = `${proxyPrefix}${v}`;
+            } else {
+              const localMatch = v.match(new RegExp(`^https?://(?:localhost|127\\.0\\.0\\.1):${targetPort}(/.*)?$`, 'i'));
+              outHeaders[k] = localMatch ? `${proxyPrefix}${localMatch[1] || '/'}` : v;
+            }
+            continue;
+          }
+          outHeaders[k] = v;
+        }
+
+        if (isHtml || isJs) {
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          const MAX_REWRITE_BYTES = 5 * 1024 * 1024;
+          let exceeded = false;
+
+          proxyRes.on('data', (chunk: Buffer) => {
+            totalBytes += chunk.byteLength;
+            if (totalBytes <= MAX_REWRITE_BYTES) {
+              chunks.push(chunk);
+            } else {
+              exceeded = true;
+            }
+          });
+          proxyRes.on('end', () => {
+            if (res.headersSent) return;
+            const raw = Buffer.concat(chunks);
+            const bodyBuf = exceeded
+              ? raw
+              : Buffer.from(
+                  isHtml
+                    ? rewritePreviewHtml(raw.toString('utf8'), proxyPrefix)
+                    : rewritePreviewJs(raw.toString('utf8'), proxyPrefix),
+                  'utf8'
+                );
+            delete outHeaders['content-length'];
+            outHeaders['content-length'] = String(bodyBuf.byteLength);
+            res.writeHead(statusCode, outHeaders);
+            res.end(bodyBuf);
+          });
+        } else {
+          res.writeHead(statusCode, outHeaders);
+          proxyRes.pipe(res);
+        }
+      }
+    );
+
+    proxyReq.on('timeout', () => {
+      proxyReq.destroy();
+      if (!res.headersSent) {
+        res.status(504).send(
+          `<!doctype html><html><body style="font-family:system-ui,sans-serif;background:#111;color:#e5e5e5;padding:32px">` +
+            `<h3 style="margin:0 0 8px">Preview server timed out</h3>` +
+            `<p style="color:#a3a3a3;font-size:13px">Local server on port ${targetPort} did not respond within 25 seconds.</p>` +
+            `</body></html>`
+        );
+      }
+    });
+
+    proxyReq.on('error', () => {
+      if (!res.headersSent) {
+        res.status(502).send(
+          `<!doctype html><html><body style="font-family:system-ui,sans-serif;background:#111;color:#e5e5e5;padding:32px">` +
+            `<h3 style="margin:0 0 8px">No preview server running on port ${targetPort}</h3>` +
+            `<p style="color:#a3a3a3;font-size:13px">Start the project dev server or ask ShreyX Code to preview the app, then click Reload.</p>` +
+            `</body></html>`
+        );
+      }
+    });
+
+    if (serializedBody) {
+      proxyReq.end(serializedBody);
+    } else if (req.method === 'GET' || req.method === 'HEAD' || req.readableEnded) {
+      proxyReq.end();
+    } else {
+      req.pipe(proxyReq);
+    }
   });
 
   // ---- Subagents ----

@@ -38,25 +38,26 @@ export const COMMAND_SAFETY_REFERENCE: CommandSafetyReferenceGroup[] = [
     tier: 'allow',
     title: 'Non-harmful workspace & dev commands (Auto-run)',
     summary:
-      'Read-only inspection, build, typecheck, test, lint, format, safe file scaffolding, and local non-destructive Git run automatically without pausing.',
+      'Read-only inspection, local project dependency installs, build/typecheck/test/lint/dev scripts, safe workspace file operations, localhost health checks, and local non-destructive Git run automatically without pausing.',
     examples: [
       'ls, pwd, cat <src>, head, tail, grep, rg, find (read-only), tree, diff, wc',
-      'mkdir, touch, cp (workspace-scoped)',
-      'npm test, npm run build/lint/typecheck/format, npx tsc/vitest/eslint/prettier',
-      'pytest, ruff, mypy, go test/build, cargo check/test, flutter analyze/test',
-      'git status, git diff, git log, git add, git commit, git checkout -b, git init',
+      'mkdir, touch, cp, mv (workspace-scoped), chmod +x <script>',
+      'npm install / npm ci / pnpm install / yarn install / pip install (workspace-local)',
+      'npm test, npm run build/lint/typecheck/dev, npx tsc/vitest/eslint/prettier/vite',
+      'pytest, ruff, mypy, uvicorn, alembic, go test/build, cargo check/test, curl http://localhost:*',
+      'git status, git diff, git log, git add, git commit, git pull, git merge, git checkout -b',
     ],
   },
   {
     tier: 'require_approval',
     title: 'Harmful or external-impact commands (Waits for on-screen permission)',
     summary:
-      'Destructive file deletions, history-rewriting or remote Git actions, package installs/publishes, database drops, cloud deploys, and network transfers pause and prompt directly on the workspace editing screen.',
+      'Destructive file deletions, history-rewriting or remote Git pushes, global/OS package installs or publishes, external network transfers, database drops, and cloud deploys pause and prompt directly on the workspace screen.',
     examples: [
-      'rm, rm -rf <workspace path>, rmdir, chmod, chown, mv, sed -i',
+      'rm, rm -rf <workspace path>, rmdir, chmod 777, chown, sed -i, tar -x, unzip',
       'git push, git push --force, git reset --hard, git clean -fd, git rebase, git branch -D',
-      'npm install <pkg>, pip install, cargo add, npm publish, gh release create',
-      'curl, wget, ssh, scp, rsync, kill, pkill, node -e, python3 -c',
+      'npm install -g, npm uninstall, npm publish, apt/brew, cargo publish, gh release create',
+      'curl/wget (external hosts), ssh, scp, rsync, kill, pkill, node -e, python3 -c',
       'psql/sqlite3 DROP/TRUNCATE, prisma migrate reset, docker prune, kubectl delete, terraform destroy',
     ],
   },
@@ -202,6 +203,15 @@ const SAFE_DEV_BINARIES = new Set([
   'black',
   'isort',
   'bandit',
+  'uvicorn',
+  'gunicorn',
+  'fastapi',
+  'flask',
+  'alembic',
+  'celery',
+  'http-server',
+  'serve',
+  'sleep',
   'gofmt',
   'golangci-lint',
   'rustc',
@@ -252,11 +262,92 @@ const SAFE_NPX_TOOLS = new Set([
   'depcheck',
   'prisma',
   'drizzle-kit',
+  'http-server',
+  'serve',
+  'concurrently',
+  'shadcn',
+  'shadcn-ui',
+  'create-next-app',
+  'create-vite',
 ]);
 
-/** Safe npm/pnpm/yarn/bun script names that perform local verification, build, lint, or formatting. */
-const SAFE_SCRIPT_PATTERN =
-  /^(test|lint|build|typecheck|type-check|check|format|fmt|compile|verify|validate|dev|start|preview|unit|e2e|coverage|codegen|generate|storybook|analyze|docs|clean:cache)([:_-][a-z0-9_-]+)?$/i;
+/** Destructive script names that should still require approval even under `npm run`. */
+const DESTRUCTIVE_SCRIPT_PATTERN =
+  /(^|[:_-])(deploy|publish|release|destroy|drop|reset|nuke|purge|delete|wipe|prod|production|rollback)($|[:_-])/i;
+
+/** Value-taking flags that may precede the subcommand in npm/pnpm/yarn/bun invocations. */
+const PKG_MANAGER_VALUE_FLAGS = new Set([
+  '--prefix',
+  '-C',
+  '--dir',
+  '--cwd',
+  '-w',
+  '--workspace',
+  '--filter',
+  '-F',
+  '--registry',
+  '--loglevel',
+  '--userconfig',
+  '--cache',
+]);
+
+function extractPkgSubcommandAndScript(args: string[]): { sub: string; subIndex: number; scriptName: string } {
+  let sub = '';
+  let subIndex = -1;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === '--') break;
+    if (PKG_MANAGER_VALUE_FLAGS.has(token)) {
+      i += 1; // skip flag value
+      continue;
+    }
+    if (token.startsWith('-')) continue;
+    sub = token.toLowerCase();
+    subIndex = i;
+    break;
+  }
+
+  let scriptName = sub;
+  if (sub === 'run' || sub === 'run-script') {
+    scriptName = '';
+    for (let i = subIndex + 1; i < args.length; i += 1) {
+      const token = args[i];
+      if (token === '--') break;
+      if (PKG_MANAGER_VALUE_FLAGS.has(token)) {
+        i += 1;
+        continue;
+      }
+      if (token.startsWith('-')) continue;
+      scriptName = token;
+      break;
+    }
+  }
+  return { sub, subIndex, scriptName };
+}
+
+function isLoopbackOnlyHttpCheck(args: string[]): boolean {
+  const urls: string[] = [];
+  for (const token of args) {
+    if (/^https?:\/\//i.test(token)) {
+      urls.push(token);
+    } else if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(token)) {
+      urls.push(`http://${token}`);
+    }
+  }
+  if (urls.length === 0) return false;
+  for (const raw of urls) {
+    try {
+      const parsed = new URL(raw);
+      const host = parsed.hostname.toLowerCase();
+      if (host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]') {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Binaries universally refused by coding agents (privilege escalation, OS/disk wipe, shell wrappers, reverse shells, env secret dumps). */
 const HARD_DENY_BINARIES = new Set([
@@ -992,14 +1083,49 @@ function evaluateSingleCommandSegment(
         reason: `Filesystem mutation "${baseBin}" outside the project workspace is blocked.`,
       };
     }
-    const isWorldWritable = baseBin === 'chmod' && args.some((a) => /777|a\+rwx|o\+w/.test(a));
+
+    // Moving/renaming files strictly inside the workspace is a routine, reversible dev workflow
+    if (baseBin === 'mv') {
+      return {
+        action: autoSafe ? 'allow' : 'require_approval',
+        riskLevel: 'low',
+        category: 'safe_dev_workflow',
+        reason: autoSafe
+          ? 'Workspace-scoped file move/rename ("mv") is non-harmful and allowed automatically.'
+          : 'Workspace file move ("mv") requires approval under current project policy.',
+      };
+    }
+
+    // Making a local workspace script executable (`chmod +x` or `chmod u+x`) is non-harmful; keep 777/o+w gated
+    if (baseBin === 'chmod') {
+      const modeToken = args.find((a) => !a.startsWith('-')) ?? '';
+      const isSafeExecBit = /^(\+x|u\+x|ug\+x|755|750|700)$/.test(modeToken);
+      const isWorldWritable = args.some((a) => /777|a\+rwx|o\+w/.test(a));
+      if (isSafeExecBit && !isWorldWritable) {
+        return {
+          action: autoSafe ? 'allow' : 'require_approval',
+          riskLevel: 'low',
+          category: 'safe_dev_workflow',
+          reason: autoSafe
+            ? `Making a workspace script executable ("chmod ${modeToken}") is safe and auto-approved.`
+            : `Permission update ("chmod ${modeToken}") requires approval under project policy.`,
+        };
+      }
+      return {
+        action: 'require_approval',
+        riskLevel: isWorldWritable ? 'critical' : 'high',
+        category: 'destructive_filesystem',
+        reason: isWorldWritable
+          ? 'Setting world-writable permissions (777) weakens security and requires explicit approval.'
+          : `Filesystem permission change ("chmod ${modeToken}") requires your permission.`,
+      };
+    }
+
     return {
       action: 'require_approval',
-      riskLevel: isWorldWritable ? 'critical' : 'high',
+      riskLevel: 'high',
       category: 'destructive_filesystem',
-      reason: isWorldWritable
-        ? 'Setting world-writable permissions (777) weakens security and requires explicit approval.'
-        : `Filesystem mutation command "${baseBin}" requires your permission.`,
+      reason: `Filesystem mutation command "${baseBin}" requires your permission.`,
     };
   }
 
@@ -1050,7 +1176,7 @@ function evaluateSingleCommandSegment(
     };
   }
 
-  // 8. Network transfer & remote shell commands (block file upload exfiltration, ask permission for downloads)
+  // 8. Network transfer & remote shell commands (block file upload exfiltration, allow localhost checks, gate external hosts)
   if (baseBin === 'curl' || baseBin === 'wget' || baseBin === 'http' || baseBin === 'ssh' || baseBin === 'scp' || baseBin === 'sftp' || baseBin === 'rsync' || baseBin === 'ftp') {
     const isExfiltration =
       (baseBin === 'curl' &&
@@ -1075,6 +1201,19 @@ function evaluateSingleCommandSegment(
         reason: `Uploading local files via "${baseBin}" is blocked to prevent data exfiltration.`,
       };
     }
+
+    // Localhost-only health checks / API testing (e.g. curl http://localhost:8000/health) are non-harmful
+    if ((baseBin === 'curl' || baseBin === 'wget' || baseBin === 'http') && isLoopbackOnlyHttpCheck(args)) {
+      return {
+        action: autoSafe ? 'allow' : 'require_approval',
+        riskLevel: 'low',
+        category: 'safe_dev_workflow',
+        reason: autoSafe
+          ? `Localhost health check ("${baseBin}" to loopback) is non-harmful and auto-approved.`
+          : `Localhost request ("${baseBin}") requires approval under project policy.`,
+      };
+    }
+
     return {
       action: 'require_approval',
       riskLevel: 'high',
@@ -1268,10 +1407,12 @@ function evaluateSingleCommandSegment(
       };
     }
 
-    // Safe local non-destructive Git workflow (`init`, `add`, `commit`, `switch`, `checkout -b`, `stash`, `fetch`, `merge`)
-    const safeLocalGit = new Set(['init', 'add', 'commit', 'switch', 'stash', 'fetch']);
-    const isSafeBranchCreate = sub === 'checkout' && (args.includes('-b') || args.includes('-B') === false && !args.includes('--') && !args.includes('.'));
-    if (safeLocalGit.has(sub) || isSafeBranchCreate) {
+    // Safe local non-destructive Git workflow (`init`, `add`, `commit`, `switch`, `checkout -b`, `stash`, `fetch`, `pull`, `merge`, `cherry-pick`, `tag` without delete)
+    const safeLocalGit = new Set(['init', 'add', 'commit', 'switch', 'stash', 'fetch', 'pull', 'merge', 'cherry-pick']);
+    const isSafeBranchCreate = sub === 'checkout' && !args.includes('-B') && !args.includes('--') && !args.includes('.');
+    const isSafeBranchDelete = sub === 'branch' && args.includes('-d') && !args.includes('-D');
+    const isSafeTagCreate = sub === 'tag' && !args.includes('-d') && !args.includes('--delete') && !args.includes('-f');
+    if (safeLocalGit.has(sub) || isSafeBranchCreate || isSafeBranchDelete || isSafeTagCreate) {
       return {
         action: autoSafe ? 'allow' : 'require_approval',
         riskLevel: 'low',
@@ -1292,12 +1433,14 @@ function evaluateSingleCommandSegment(
 
   // 15. JS/TS Package Managers (`npm`, `npx`, `pnpm`, `pnpx`, `yarn`, `bun`, `bunx`)
   if (['npm', 'npx', 'pnpm', 'pnpx', 'yarn', 'bun', 'bunx'].includes(baseBin)) {
-    if (sub === 'publish' || sub === 'unpublish' || sub === 'deprecate') {
+    const { sub: pkgSub, scriptName } = extractPkgSubcommandAndScript(args);
+
+    if (pkgSub === 'publish' || pkgSub === 'unpublish' || pkgSub === 'deprecate') {
       return {
         action: 'require_approval',
         riskLevel: 'critical',
         category: 'remote_git_or_publish',
-        reason: `Publishing packages ("${baseBin} ${sub}") affects public registries and requires permission.`,
+        reason: `Publishing packages ("${baseBin} ${pkgSub}") affects public registries and requires permission.`,
       };
     }
 
@@ -1349,35 +1492,58 @@ function evaluateSingleCommandSegment(
       };
     }
 
-    // Package install / add / remove / uninstall -> external supply-chain mutation, require permission
-    if (['install', 'i', 'add', 'remove', 'rm', 'uninstall', 'un', 'update', 'upgrade', 'up', 'link'].includes(sub)) {
-      const isGlobal = args.some((a) => a === '-g' || a === '--global');
+    // Global installs, removals, and system links still require explicit permission
+    const isGlobal = args.some((a) => a === '-g' || a === '--global');
+    if (isGlobal || ['remove', 'rm', 'uninstall', 'un', 'link'].includes(pkgSub)) {
       return {
         action: 'require_approval',
         riskLevel: isGlobal ? 'critical' : 'high',
         category: 'package_mutation',
         reason: isGlobal
-          ? `Global package installation ("${baseBin} ${sub} -g") modifies system packages and requires permission.`
-          : `Package modification ("${baseBin} ${sub}") installs or removes dependencies and requires your permission.`,
+          ? `Global package installation ("${baseBin} ${pkgSub} -g") modifies system packages and requires permission.`
+          : `Removing or linking packages ("${baseBin} ${pkgSub}") requires your permission.`,
       };
     }
 
-    // Safe read-only / lockfile / verification / build / test / lint / format scripts
-    const scriptName = sub === 'run' || sub === 'run-script' ? args[1] || '' : sub;
-    const isSafeReadPkg = ['ls', 'list', 'outdated', 'audit', 'view', 'info', 'why', 'explain', 'ci', 'test', 't'].includes(sub);
-    const isSafeRunScript =
-      (sub === 'run' || sub === 'run-script') && SAFE_SCRIPT_PATTERN.test(scriptName);
-    const isDirectSafeScript =
-      (baseBin === 'yarn' || baseBin === 'pnpm' || baseBin === 'bun') && SAFE_SCRIPT_PATTERN.test(sub);
-
-    if (isSafeReadPkg || isSafeRunScript || isDirectSafeScript) {
+    // Local project dependency install/add/ci/update (strictly workspace-scoped, non-global) -> auto-run when autoSafe
+    if (['install', 'i', 'ci', 'add', 'update', 'upgrade', 'up', 'init', 'create'].includes(pkgSub) || (!pkgSub && baseBin === 'yarn')) {
+      if (argsEscapeWorkspace(args)) {
+        return {
+          action: 'deny',
+          riskLevel: 'critical',
+          category: 'destructive_filesystem',
+          reason: `Running "${baseBin}" against paths outside the workspace is blocked.`,
+        };
+      }
       return {
         action: autoSafe ? 'allow' : 'require_approval',
         riskLevel: 'low',
         category: 'safe_dev_workflow',
         reason: autoSafe
-          ? `Non-harmful project command ("${baseBin} ${sub}${sub === 'run' && scriptName ? ` ${scriptName}` : ''}") auto-approved.`
-          : `Project command ("${baseBin} ${sub}") requires approval under project policy.`,
+          ? `Local workspace dependency command ("${baseBin} ${pkgSub || 'install'}") is scoped to this project and auto-approved.`
+          : `Local dependency install ("${baseBin} ${pkgSub || 'install'}") requires approval under project policy.`,
+      };
+    }
+
+    // Safe read-only / verification / build / test / dev / non-destructive project scripts
+    const isSafeReadPkg = ['ls', 'list', 'outdated', 'audit', 'view', 'info', 'why', 'explain', 'test', 't', 'start', 'exec'].includes(pkgSub);
+    const isNonDestructiveRunScript =
+      (pkgSub === 'run' || pkgSub === 'run-script') &&
+      Boolean(scriptName) &&
+      !DESTRUCTIVE_SCRIPT_PATTERN.test(scriptName);
+    const isDirectNonDestructiveScript =
+      (baseBin === 'yarn' || baseBin === 'pnpm' || baseBin === 'bun') &&
+      Boolean(pkgSub) &&
+      !DESTRUCTIVE_SCRIPT_PATTERN.test(pkgSub);
+
+    if (isSafeReadPkg || isNonDestructiveRunScript || isDirectNonDestructiveScript) {
+      return {
+        action: autoSafe ? 'allow' : 'require_approval',
+        riskLevel: 'low',
+        category: 'safe_dev_workflow',
+        reason: autoSafe
+          ? `Non-harmful project command ("${baseBin} ${pkgSub}${pkgSub === 'run' && scriptName ? ` ${scriptName}` : ''}") auto-approved.`
+          : `Project command ("${baseBin} ${pkgSub}") requires approval under project policy.`,
       };
     }
 
@@ -1385,7 +1551,7 @@ function evaluateSingleCommandSegment(
       action: 'require_approval',
       riskLevel: 'high',
       category: 'package_mutation',
-      reason: `Package manager command ("${baseBin} ${sub}") requires explicit authorization.`,
+      reason: `Package manager command ("${baseBin} ${pkgSub || scriptName}") requires explicit authorization.`,
     };
   }
 
@@ -1397,6 +1563,39 @@ function evaluateSingleCommandSegment(
         riskLevel: 'low',
         category: 'read_only_inspection',
         reason: `Read-only Python environment inspection ("${baseBin} ${sub}") is safe.`,
+      };
+    }
+    if (sub === 'publish' || sub === 'uninstall' || sub === 'remove' || args.includes('--system') || args.includes('--break-system-packages')) {
+      return {
+        action: 'require_approval',
+        riskLevel: sub === 'publish' ? 'critical' : 'high',
+        category: sub === 'publish' ? 'remote_git_or_publish' : 'package_mutation',
+        reason: `Python package operation ("${baseBin} ${sub}") requires your permission.`,
+      };
+    }
+    const isLocalPythonInstall =
+      sub === 'install' ||
+      sub === 'sync' ||
+      sub === 'add' ||
+      sub === 'venv' ||
+      sub === 'run' ||
+      (baseBin === 'uv' && sub === 'pip' && (args[1] || '').toLowerCase() === 'install');
+    if (isLocalPythonInstall) {
+      if (argsEscapeWorkspace(args)) {
+        return {
+          action: 'deny',
+          riskLevel: 'critical',
+          category: 'destructive_filesystem',
+          reason: `Running "${baseBin}" on paths outside the workspace is blocked.`,
+        };
+      }
+      return {
+        action: autoSafe ? 'allow' : 'require_approval',
+        riskLevel: 'low',
+        category: 'safe_dev_workflow',
+        reason: autoSafe
+          ? `Local Python project dependency command ("${baseBin} ${sub}") is auto-approved.`
+          : `Python dependency command ("${baseBin} ${sub}") requires approval under project policy.`,
       };
     }
     return {

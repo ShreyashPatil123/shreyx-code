@@ -338,11 +338,23 @@ export function formatAgentError(rawContent: string): FormattedAgentError {
       if (message) {
         const firstLine = message.split('\n')[0].trim();
         const statusStr = String(outerErr.status ?? '');
+        const combined = `${cleaned} ${statusStr} ${message}`;
         let title = 'Model request failed';
+        let summary = firstLine;
         if (String(code) === '503' || /UNAVAILABLE|high demand|overloaded/i.test(statusStr + message)) {
           title = 'Model temporarily busy';
         } else if (String(code) === '429' || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(statusStr + message)) {
           title = 'Rate limit or quota reached';
+        } else if (/invalid extraction request|check model,\s*messages,\s*labels|not a chat model|does not support chat|does not support tool|unsupported model/i.test(combined)) {
+          title = 'Incompatible model endpoint';
+          summary =
+            'This endpoint is a specialized non-chat model (such as extraction or classification) and cannot run chat/coding turns. Switch to a chat/coding model or click Retry.';
+        } else if (/content safety|safety screening|safety filter/i.test(combined)) {
+          title = 'Request blocked by provider safety filter';
+        } else if (/\b422\b|unprocessable/i.test(combined)) {
+          title = 'Model rejected request format (HTTP 422)';
+        } else if (String(code) === '404' || /model_not_found|model_decommissioned|does not exist/i.test(combined)) {
+          title = 'Model unavailable or not found';
         } else if (/thought_signature/i.test(message)) {
           title = 'Cross-provider tool history mismatch';
         } else if (/tool_use_failed|failed_generation|failed to call a function/i.test(statusStr + message)) {
@@ -354,8 +366,8 @@ export function formatAgentError(rawContent: string): FormattedAgentError {
         }
         return {
           title,
-          summary: firstLine.length > 220 ? `${firstLine.slice(0, 217)}...` : firstLine,
-          rawDetails: cleaned.length > firstLine.length + 20 ? cleaned : null,
+          summary: summary.length > 220 ? `${summary.slice(0, 217)}...` : summary,
+          rawDetails: cleaned.length > firstLine.length + 20 || summary !== firstLine ? cleaned : null,
         };
       }
     } catch {
@@ -383,6 +395,15 @@ export function formatAgentError(rawContent: string): FormattedAgentError {
     };
   }
 
+  if (/invalid extraction request|check model,\s*messages,\s*labels|not a chat model|cannot be used for chat or coding/i.test(cleaned)) {
+    return {
+      title: 'Incompatible model endpoint',
+      summary:
+        'This endpoint is a specialized non-chat model (such as extraction or classification) and cannot run chat/coding turns. Switch to a chat/coding model or click Retry.',
+      rawDetails: cleaned,
+    };
+  }
+
   // Extract `"message":"..."` even from truncated JSON provider error payloads
   const embeddedMsgMatch = /"message"\s*:\s*"([^"]+)"/.exec(cleaned);
   if (embeddedMsgMatch && embeddedMsgMatch[1]) {
@@ -390,13 +411,16 @@ export function formatAgentError(rawContent: string): FormattedAgentError {
     const isRateLimit = /\b429\b|rate limit|TPM|RPM|quota|RESOURCE_EXHAUSTED/i.test(cleaned);
     const isBusy = /\b503\b|UNAVAILABLE|high demand|overloaded/i.test(cleaned);
     const isToolMalformed = /tool_use_failed|failed_generation|failed to call a function/i.test(cleaned);
+    const isUnprocessable = /\b422\b|unprocessable/i.test(cleaned);
     const title = isRateLimit
       ? 'Rate limit or quota reached'
       : isBusy
         ? 'Model temporarily busy'
         : isToolMalformed
           ? 'Malformed tool call from model'
-          : 'Model request failed';
+          : isUnprocessable
+            ? 'Model rejected request format (HTTP 422)'
+            : 'Model request failed';
     return {
       title,
       summary: extracted.length > 220 ? `${extracted.slice(0, 217)}...` : extracted,
@@ -629,6 +653,51 @@ export interface TimelineTurn {
   id: string;
   userMessage: SessionMessage | null;
   items: SessionMessage[];
+}
+
+export const ARTIFACT_TOOL_NAMES = new Set([
+  'create_artifact',
+  'update_artifact',
+  'create_walkthrough',
+  'save_research_artifact',
+]);
+
+/**
+ * Extracts the artifact ID produced or updated by a tool execution message.
+ */
+export function extractArtifactIdFromMessage(msg: SessionMessage): string | null {
+  if (msg.role !== 'tool' || !msg.toolName || !ARTIFACT_TOOL_NAMES.has(msg.toolName)) return null;
+  const raw = msg.toolResult || msg.content;
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as { artifactId?: unknown; artifact?: { id?: unknown } };
+      if (typeof parsed.artifactId === 'string' && parsed.artifactId) return parsed.artifactId;
+      if (typeof parsed.artifact?.id === 'string' && parsed.artifact.id) return parsed.artifact.id;
+    } catch {
+      const m = /"artifactId"\s*:\s*"([^"]+)"/.exec(raw);
+      if (m?.[1]) return m[1];
+    }
+  }
+  const argId = msg.toolArgs?.artifactId;
+  if (typeof argId === 'string' && argId.trim()) return argId.trim();
+  return null;
+}
+
+/**
+ * Collects unique artifact IDs created or updated during a specific chat turn,
+ * preserving chronological order so artifact cards can be rendered at the very bottom of that turn.
+ */
+export function collectTurnArtifactIds(turn: TimelineTurn): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const msg of turn.items) {
+    const aid = extractArtifactIdFromMessage(msg);
+    if (aid && !seen.has(aid)) {
+      seen.add(aid);
+      ids.push(aid);
+    }
+  }
+  return ids;
 }
 
 /**

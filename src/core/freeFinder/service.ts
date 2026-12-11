@@ -417,7 +417,7 @@ export class FreeFinderService {
         lastLatencyMs: latencyMs,
       });
       if (verifyOutcome.rateLimited) {
-        this.markProviderExhausted(dbProvId, safeErr, 15);
+        this.markProviderExhausted(dbProvId, safeErr, 2);
       }
       this.db.logAudit({
         projectId: null,

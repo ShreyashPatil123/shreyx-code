@@ -57,6 +57,7 @@ export interface LiveFileActivityEvent {
   durationMs?: number;
   diffAvailable?: boolean;
   summary?: string;
+  content?: string;
 }
 
 export interface LiveProgressItem {
@@ -69,12 +70,42 @@ export interface LiveProgressItem {
   timestamp: string;
 }
 
+export interface LiveCommandProgressEvent {
+  id: string;
+  command: string;
+  cwd: string;
+  status: 'running' | 'waiting' | 'completed' | 'failed';
+  phaseLabel: string;
+  elapsedMs: number;
+  outputTail: string;
+  exitCode?: number | null;
+  approvalId?: string | null;
+  startedAt: string;
+  updatedAt: string;
+}
+
+export interface BrowserPreviewEvent {
+  sessionId: string;
+  port: number | null;
+  url: string;
+  displayUrl: string;
+  title: string;
+  status: 'starting' | 'running' | 'stopped' | 'error';
+  command?: string;
+  cwd?: string;
+  logs: string[];
+  startedAt: string;
+  error?: string;
+}
+
 export interface LiveSessionSnapshot {
   sessionId: string;
   running: boolean;
   phase: ExecutionPhase;
   progress: LiveProgressItem[];
   fileActivities: LiveFileActivityEvent[];
+  activeCommand?: LiveCommandProgressEvent | null;
+  browserPreview?: BrowserPreviewEvent | null;
   streamingAnswer: {
     active: boolean;
     text: string;
@@ -214,7 +245,7 @@ async function ecoFetch<T>(url: string, init?: RequestInit): Promise<T> {
     const errObj = data as { error?: string; code?: string; requiresConfirmation?: boolean };
     const message = errObj.error || `Request failed (HTTP ${res.status})`;
     const pathname = url.split('?')[0];
-    if (res.status === 401 && !PUBLIC_AUTH_ENDPOINTS.has(pathname)) {
+    if (res.status === 401 && errObj.code === 'AUTH_REQUIRED' && !PUBLIC_AUTH_ENDPOINTS.has(pathname)) {
       ecoUnauthorizedHandler?.(message);
     }
     const err = new Error(message) as Error & {
@@ -323,10 +354,12 @@ export const ecosystemApi = {
     ecoFetch<{ ok: boolean }>(`/api/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   revokeOtherAuthSessions: () =>
     ecoFetch<{ ok: boolean; revokedCount: number }>('/api/auth/sessions/revoke-others', { method: 'POST' }),
-  deleteAccount: (currentPassword: string) =>
+  deleteAccount: (payload: string | { currentPassword?: string; confirmPhrase?: string }) =>
     ecoFetch<{ ok: boolean; deviceConnectionsPreserved: boolean }>('/api/auth/account', {
       method: 'DELETE',
-      body: JSON.stringify({ currentPassword }),
+      body: JSON.stringify(
+        typeof payload === 'string' ? { currentPassword: payload } : payload
+      ),
     }),
 
   // ---- Phase 6: Device Manager & Non-Secret Backup ----
@@ -608,4 +641,13 @@ export const ecosystemApi = {
     }),
   uninstallPlugin: (id: string) =>
     ecoFetch<{ ok: boolean }>(`/api/plugins/installed/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // ---- Managed In-App Browser Preview ----
+  getSessionPreview: (sessionId: string) =>
+    ecoFetch<{ preview: BrowserPreviewEvent | null }>(`/api/sessions/${encodeURIComponent(sessionId)}/preview`),
+  stopSessionPreview: (sessionId: string) =>
+    ecoFetch<{ ok: boolean; stopped: boolean }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/preview/stop`,
+      { method: 'POST' }
+    ),
 };

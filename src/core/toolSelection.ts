@@ -1,4 +1,5 @@
 import type { CanonicalToolDefinition } from './providers/types';
+import { isChatEligibleModelId } from './providers/modelClassification';
 import { STRICT_FREE_ONLY_CLASSIFICATIONS } from './freeFinder/types';
 import type { ModelDefinition, ProviderWithStatus, ReasoningEffort } from './types';
 
@@ -419,6 +420,7 @@ export function selectAlternateModelOnOverload(params: {
 
   const isEligibleModel = (provider: ProviderWithStatus, m: ModelDefinition): boolean => {
     if (!m.enabled) return false;
+    if (!isChatEligibleModelId(m.modelId)) return false;
     if (provider.id === currentProviderId && m.id === currentModelId) return false;
     if (requireToolCalling && !m.capabilities.toolCalling) return false;
     if (freeOnlyActive && provider.locality === 'cloud') {

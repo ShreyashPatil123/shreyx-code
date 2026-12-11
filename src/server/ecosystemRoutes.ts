@@ -453,7 +453,10 @@ export function registerEcosystemRoutes(
     const auth = requireAuth(req, res);
     if (!auth) return;
     try {
-      const result = authService.deleteAccount(auth.account.id, String(req.body?.currentPassword ?? ''));
+      const result = authService.deleteAccount(auth.account.id, {
+        currentPassword: typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '',
+        confirmPhrase: typeof req.body?.confirmPhrase === 'string' ? req.body.confirmPhrase : '',
+      });
       clearAuthCookies(res, req);
       res.json({ ...result, deviceConnectionsPreserved: true });
     } catch (err) {
@@ -672,7 +675,10 @@ export function registerEcosystemRoutes(
       if (!server) {
         const activeCred = await githubService.getActiveToken(current?.account.id ?? null);
         if (!activeCred) {
-          res.status(401).json({ error: 'Connect GitHub first to configure GitHub Official MCP toolsets.' });
+          res.status(401).json({
+            error: 'Connect GitHub first to configure GitHub Official MCP toolsets.',
+            code: 'GITHUB_NOT_CONNECTED',
+          });
           return;
         }
         server = await mcpService.upsertOfficialGitHubMcpServer({
@@ -1002,7 +1008,8 @@ export function registerEcosystemRoutes(
       res.json(result);
     } catch (err) {
       const status = err instanceof GitHubError ? err.statusCode : 400;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to list repos.' });
+      const code = err instanceof GitHubError ? err.code : 'GITHUB_ERROR';
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to list repos.', code });
     }
   });
 
@@ -1014,7 +1021,8 @@ export function registerEcosystemRoutes(
       res.status(201).json(result);
     } catch (err) {
       const status = err instanceof GitHubError ? err.statusCode : 400;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to create repo.' });
+      const code = err instanceof GitHubError ? err.code : 'GITHUB_ERROR';
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to create repo.', code });
     }
   });
 
@@ -1040,7 +1048,8 @@ export function registerEcosystemRoutes(
       });
     } catch (err) {
       const status = err instanceof GitHubError ? err.statusCode : 400;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to inspect repository.' });
+      const code = err instanceof GitHubError ? err.code : 'GITHUB_ERROR';
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to inspect repository.', code });
     }
   });
 
@@ -1058,7 +1067,8 @@ export function registerEcosystemRoutes(
       res.status(201).json(result);
     } catch (err) {
       const status = err instanceof GitHubError ? err.statusCode : 400;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to create PR.' });
+      const code = err instanceof GitHubError ? err.code : 'GITHUB_ERROR';
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to create PR.', code });
     }
   });
 
@@ -1076,7 +1086,8 @@ export function registerEcosystemRoutes(
       res.status(201).json(result);
     } catch (err) {
       const status = err instanceof GitHubError ? err.statusCode : 400;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to create issue.' });
+      const code = err instanceof GitHubError ? err.code : 'GITHUB_ERROR';
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to create issue.', code });
     }
   });
 
@@ -1101,7 +1112,8 @@ export function registerEcosystemRoutes(
       res.status(201).json({ ...result, project });
     } catch (err) {
       const status = err instanceof GitHubError ? err.statusCode : 400;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Clone failed.' });
+      const code = err instanceof GitHubError ? err.code : 'GITHUB_ERROR';
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Clone failed.', code });
     }
   });
 

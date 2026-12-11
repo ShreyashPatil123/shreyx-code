@@ -1,7 +1,9 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { NO_PROJECT_WORKSPACE_ID } from './types';
 import type {
   AgentRole,
   ApprovalRequest,
@@ -38,6 +40,7 @@ import type {
   UserQuestionRequest,
 } from './types';
 import type { FreeClassification, FreeRegistrySnapshot, FreeUsageRecord } from './freeFinder/types';
+import { inferDiscoveredModelProfile, isChatEligibleModelId } from './providers/modelClassification';
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -473,30 +476,92 @@ export class ShreyXDatabase {
       )
       .run();
 
-    // Register the active local workspace directory if no project exists yet (no dummy sessions)
-    const projectCount = this.db.prepare('SELECT COUNT(*) as c FROM projects').get() as { c: number };
-    if (projectCount.c === 0) {
-      const workspacePath = process.cwd();
-      const projectId = 'proj_workspace_default';
-      this.db
-        .prepare(
-          `INSERT INTO projects (id, name, root_path, description, default_branch, allow_network, auto_approve_read_tools, auto_approve_safe_commands, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          projectId,
-          path.basename(workspacePath) || 'workspace',
-          workspacePath,
-          '',
-          'main',
-          0,
-          1,
-          1,
-          ts,
-          ts
-        );
+    // Do NOT auto-seed process.cwd() ("applet") as a workspace project.
+    // Clean up any legacy unused auto-seeded proj_workspace_default that has zero sessions.
+    try {
+      const autoSeeded = this.db
+        .prepare('SELECT id FROM projects WHERE id = ?')
+        .get('proj_workspace_default') as { id: string } | undefined;
+      if (autoSeeded) {
+        const sessCount = this.db
+          .prepare('SELECT COUNT(*) as c FROM sessions WHERE project_id = ?')
+          .get('proj_workspace_default') as { c: number };
+        if (sessCount.c === 0) {
+          this.db.prepare('DELETE FROM projects WHERE id = ?').run('proj_workspace_default');
+        }
+      }
+    } catch {
+      // ignore cleanup error on minimal legacy schemas
     }
 
+    this._seedDefaultProvidersIfEmpty();
+
+    // Clean up legacy auto-discovered non-chat models (e.g. extraction/PII/CLIP/safety NIMs)
+    // and upgrade flat placeholder scores (80/84) to inferred capability scores so routing & failover stay healthy.
+    this.healDiscoveredModels();
+  }
+
+  private healDiscoveredModels(): void {
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT id, model_id, coding_score, tool_reliability, capabilities_json, is_manual, enabled
+           FROM models
+           WHERE is_manual = 0`
+        )
+        .all() as Array<{
+        id: string;
+        model_id: string;
+        coding_score: number;
+        tool_reliability: number;
+        capabilities_json: string;
+        is_manual: number;
+        enabled: number;
+      }>;
+
+      const disableStmt = this.db.prepare('UPDATE models SET enabled = 0 WHERE id = ?');
+      const clearActiveStmt = this.db.prepare('UPDATE sessions SET active_model_id = NULL WHERE active_model_id = ?');
+      const updateProfileStmt = this.db.prepare(
+        'UPDATE models SET coding_score = ?, tool_reliability = ?, capabilities_json = ? WHERE id = ?'
+      );
+
+      for (const row of rows) {
+        if (!isChatEligibleModelId(row.model_id)) {
+          if (row.enabled !== 0) {
+            disableStmt.run(row.id);
+          }
+          clearActiveStmt.run(row.id);
+          continue;
+        }
+        if (row.coding_score === 80 && row.tool_reliability === 84) {
+          let existingCaps: Record<string, unknown> = {};
+          try {
+            existingCaps = JSON.parse(row.capabilities_json) as Record<string, unknown>;
+          } catch {
+            existingCaps = {};
+          }
+          const ctxLen = typeof existingCaps.contextLength === 'number' ? existingCaps.contextLength : undefined;
+          const profile = inferDiscoveredModelProfile(row.model_id, ctxLen);
+          const mergedCaps = {
+            ...existingCaps,
+            ...profile.capabilities,
+            contextLength: ctxLen ?? profile.capabilities.contextLength,
+          };
+          updateProfileStmt.run(
+            profile.codingScore,
+            profile.toolReliability,
+            JSON.stringify(mergedCaps),
+            row.id
+          );
+        }
+      }
+    } catch {
+      // ignore on minimal test schemas
+    }
+  }
+
+  private _seedDefaultProvidersIfEmpty(): void {
+    const ts = nowIso();
     // Only auto-register providers whose real server-side credentials are present in the environment
     const providerCount = this.db.prepare('SELECT COUNT(*) as c FROM providers').get() as { c: number };
     if (providerCount.c === 0) {
@@ -818,10 +883,58 @@ export class ShreyXDatabase {
     const rows = this.db
       .prepare(
         `SELECT * FROM projects
+         WHERE id != ?
          ORDER BY pinned DESC, favorite DESC, COALESCE(last_opened_at, updated_at, created_at) DESC, created_at ASC`
       )
-      .all() as Array<Record<string, unknown>>;
+      .all(NO_PROJECT_WORKSPACE_ID) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapProject(r));
+  }
+
+  ensureNoProjectWorkspace(): ProjectRecord {
+    const scratchpadDir = path.resolve(path.join(os.tmpdir(), 'shreyx-scratchpad'));
+    fs.mkdirSync(scratchpadDir, { recursive: true });
+    const existing = this.getProject(NO_PROJECT_WORKSPACE_ID);
+    if (existing) {
+      if (!fs.existsSync(existing.rootPath)) {
+        fs.mkdirSync(existing.rootPath, { recursive: true });
+      }
+      return existing;
+    }
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO projects (
+          id, name, root_path, description, default_branch,
+          allow_network, auto_approve_read_tools, auto_approve_safe_commands,
+          icon, color, category, pinned, favorite, workspace_type,
+          secondary_folders_json, settings_json, last_opened_at, remote_url,
+          created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        NO_PROJECT_WORKSPACE_ID,
+        'No Project',
+        scratchpadDir,
+        'Direct chat without a selected workspace folder. Create a project folder anytime from chat.',
+        'main',
+        0,
+        1,
+        1,
+        'sparkles',
+        '#64748b',
+        '__system_scratchpad__',
+        0,
+        0,
+        'local',
+        '[]',
+        JSON.stringify(normalizeProjectSettings({})),
+        ts,
+        null,
+        ts,
+        ts
+      );
+    return this.getProject(NO_PROJECT_WORKSPACE_ID)!;
   }
 
   getProject(id: string): ProjectRecord | null {
@@ -1387,6 +1500,25 @@ export class ShreyXDatabase {
         id
       );
     return this.getSession(id);
+  }
+
+  reassignSessionProject(sessionId: string, newProjectId: string): SessionRecord | null {
+    const session = this.getSession(sessionId);
+    const project = this.getProject(newProjectId);
+    if (!session || !project) return null;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE sessions
+         SET project_id = ?, execution_target = 'local', worktree_path = NULL, worktree_branch = NULL, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(newProjectId, ts, sessionId);
+    this.db.prepare('UPDATE approval_requests SET project_id = ? WHERE session_id = ?').run(newProjectId, sessionId);
+    this.db.prepare('UPDATE user_question_requests SET project_id = ? WHERE session_id = ?').run(newProjectId, sessionId);
+    this.db.prepare('UPDATE artifacts SET project_id = ? WHERE session_id = ?').run(newProjectId, sessionId);
+    this.touchProjectOpened(newProjectId);
+    return this.getSession(sessionId);
   }
 
   deleteSession(id: string): boolean {
@@ -2093,13 +2225,39 @@ export class ShreyXDatabase {
     const active = new Set<string>();
     for (const r of rows) {
       const reason = r.exhausted_reason ?? '';
-      // Never lock out an entire provider for 15 minutes over a transient single-model TPM/RPM limit
-      if (/\b(TPM|RPM)\b|tokens per minute|requests per minute/i.test(reason)) {
+      // Never lock out an entire provider for transient per-minute/burst 429 Too Many Requests
+      if (
+        /\b(TPM|RPM)\b|tokens per minute|requests per minute/i.test(reason) ||
+        (/too many requests/i.test(reason) && !/billing|per day|daily|insufficient_quota|credit/i.test(reason))
+      ) {
         continue;
       }
       active.add(String(r.provider_id));
     }
     return active;
+  }
+
+  getActiveExhaustedProviderExpirations(): Map<string, number> {
+    const nowIsoStr = new Date().toISOString();
+    const rows = this.db
+      .prepare(
+        'SELECT provider_id, exhausted_until FROM provider_quota_state WHERE exhausted_until IS NOT NULL AND exhausted_until > ?'
+      )
+      .all(nowIsoStr) as Array<{ provider_id: string; exhausted_until: string }>;
+    const map = new Map<string, number>();
+    for (const r of rows) {
+      const ts = Date.parse(r.exhausted_until);
+      if (Number.isFinite(ts)) {
+        map.set(String(r.provider_id), ts);
+      }
+    }
+    return map;
+  }
+
+  clearProviderQuotaState(providerId: string): void {
+    this.db
+      .prepare('UPDATE provider_quota_state SET exhausted_until = NULL, exhausted_reason = NULL, updated_at = ? WHERE provider_id = ?')
+      .run(nowIso(), providerId);
   }
 
   logFreeUsage(input: Omit<FreeUsageRecord, 'id' | 'createdAt'>): FreeUsageRecord {

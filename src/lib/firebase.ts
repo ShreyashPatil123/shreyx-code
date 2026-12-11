@@ -1,6 +1,7 @@
 import { initializeApp } from 'firebase/app';
 import {
   browserLocalPersistence,
+  deleteUser,
   getAuth,
   GoogleAuthProvider,
   setPersistence,
@@ -9,6 +10,7 @@ import {
   type User,
 } from 'firebase/auth';
 import {
+  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
@@ -161,6 +163,32 @@ export async function signOutFirebase(): Promise<void> {
 }
 
 /**
+ * Cleans up the current user's Firestore profile and Firebase Auth user (best-effort)
+ * and guarantees Firebase sign-out so a deleted account is never silently re-synced.
+ */
+export async function deleteFirebaseAccountData(): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+
+  try {
+    await deleteDoc(doc(db, 'users', user.uid));
+  } catch {
+    // Ignore if Firestore rules or offline state prevent deletion
+  }
+
+  try {
+    await deleteUser(user);
+  } catch {
+    // If Firebase requires recent re-authentication, ensure clean sign-out so the session is terminated
+    try {
+      await firebaseSignOut(auth);
+    } catch {
+      // ignore sign-out error
+    }
+  }
+}
+
+/**
  * Loads the authenticated user's persistent profile from Firestore (`/users/{uid}`),
  * or creates it on first sign-in adhering strictly to `firebase-blueprint.json` constraints.
  */
@@ -169,38 +197,6 @@ export async function loadOrCreateFirestoreProfile(user: User): Promise<Firestor
   const email = clampString(user.email, 254, 'user@shreyx.local').toLowerCase();
   const docPath = `users/${uid}`;
   const ref = doc(db, 'users', uid);
-
-  let snap;
-  try {
-    snap = await getDoc(ref);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, docPath);
-  }
-
-  if (snap.exists()) {
-    const data = snap.data() as Record<string, unknown>;
-    return {
-      uid,
-      email: clampString(data.email, 254, email),
-      displayName: sanitizeDisplayName(typeof data.displayName === 'string' ? data.displayName : user.displayName, email),
-      bio: clampString(data.bio, 240, ''),
-      avatarColor:
-        typeof data.avatarColor === 'string' && AVATAR_HEX_RE.test(data.avatarColor)
-          ? data.avatarColor
-          : pickAvatarColor(uid),
-      photoURL: clampString(data.photoURL, 512, user.photoURL || ''),
-      onboardingCompleted: Boolean(data.onboardingCompleted),
-      roleFocus: VALID_ROLES.has(data.roleFocus as AccountWorkspacePreferences['roleFocus'])
-        ? (data.roleFocus as AccountWorkspacePreferences['roleFocus'])
-        : 'software_engineering',
-      defaultRunMode: VALID_MODES.has(data.defaultRunMode as AccountWorkspacePreferences['defaultRunMode'])
-        ? (data.defaultRunMode as AccountWorkspacePreferences['defaultRunMode'])
-        : 'autonomous',
-      preferredTheme: VALID_THEMES.has(data.preferredTheme as NonNullable<AccountWorkspacePreferences['preferredTheme']>)
-        ? (data.preferredTheme as NonNullable<AccountWorkspacePreferences['preferredTheme']>)
-        : 'graphite',
-    };
-  }
 
   const initial: FirestoreUserProfile = {
     uid,
@@ -216,13 +212,43 @@ export async function loadOrCreateFirestoreProfile(user: User): Promise<Firestor
   };
 
   try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const data = snap.data() as Record<string, unknown>;
+      return {
+        uid,
+        email: clampString(data.email, 254, email),
+        displayName: sanitizeDisplayName(typeof data.displayName === 'string' ? data.displayName : user.displayName, email),
+        bio: clampString(data.bio, 240, ''),
+        avatarColor:
+          typeof data.avatarColor === 'string' && AVATAR_HEX_RE.test(data.avatarColor)
+            ? data.avatarColor
+            : pickAvatarColor(uid),
+        photoURL: clampString(data.photoURL, 512, user.photoURL || ''),
+        onboardingCompleted: Boolean(data.onboardingCompleted),
+        roleFocus: VALID_ROLES.has(data.roleFocus as AccountWorkspacePreferences['roleFocus'])
+          ? (data.roleFocus as AccountWorkspacePreferences['roleFocus'])
+          : 'software_engineering',
+        defaultRunMode: VALID_MODES.has(data.defaultRunMode as AccountWorkspacePreferences['defaultRunMode'])
+          ? (data.defaultRunMode as AccountWorkspacePreferences['defaultRunMode'])
+          : 'autonomous',
+        preferredTheme: VALID_THEMES.has(data.preferredTheme as NonNullable<AccountWorkspacePreferences['preferredTheme']>)
+          ? (data.preferredTheme as NonNullable<AccountWorkspacePreferences['preferredTheme']>)
+          : 'graphite',
+      };
+    }
+
     await setDoc(ref, {
       ...initial,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, docPath);
+    try {
+      handleFirestoreError(error, OperationType.GET, docPath);
+    } catch {
+      // Diagnostic already logged; allow Google sign-in to proceed using server-verified session.
+    }
   }
 
   return initial;
@@ -261,7 +287,11 @@ export async function saveFirestoreOnboarding(
   try {
     await updateDoc(ref, patch);
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, docPath);
+    try {
+      handleFirestoreError(error, OperationType.UPDATE, docPath);
+    } catch {
+      // Diagnostic logged; server session already stores onboarding preferences.
+    }
   }
 }
 
@@ -290,6 +320,10 @@ export async function saveFirestoreProfile(
   try {
     await updateDoc(ref, patch);
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, docPath);
+    try {
+      handleFirestoreError(error, OperationType.UPDATE, docPath);
+    } catch {
+      // Diagnostic logged; server session already stores profile updates.
+    }
   }
 }

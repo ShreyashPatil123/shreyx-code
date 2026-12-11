@@ -41,6 +41,31 @@ test('sanitizeSvg strips scripts, event handlers, foreignObject, javascript: URL
   assert.equal(sanitizeSvg('<div>not svg</div>'), '');
 });
 
+test('sanitizeSvg preserves native SVG <text> and <tspan> diagram labels and safe theme styles', () => {
+  const mermaidSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
+    <style>text, tspan { fill: #f3f3f5; } .cluster-label text { font-weight: 600; }</style>
+    <g class="cluster">
+      <rect x="10" y="10" width="300" height="200" />
+      <g class="cluster-label">
+        <text x="160" y="30"><tspan dy="0" x="160">Frontend (Next.js 15 + TypeScript)</tspan></text>
+      </g>
+    </g>
+    <g class="node">
+      <rect x="40" y="60" width="180" height="44" />
+      <g class="label">
+        <text x="130" y="86"><tspan>App Router Pages</tspan></text>
+      </g>
+    </g>
+  </svg>`;
+
+  const safe = sanitizeSvg(mermaidSvg);
+  assert.ok(safe.includes('<text'));
+  assert.ok(safe.includes('<tspan'));
+  assert.ok(safe.includes('Frontend (Next.js 15 + TypeScript)'));
+  assert.ok(safe.includes('App Router Pages'));
+  assert.ok(safe.includes('fill: #f3f3f5'));
+});
+
 test('extractArtifactOutline skips headings inside fenced code blocks and deduplicates slugs', () => {
   const md = [
     '# System Architecture',

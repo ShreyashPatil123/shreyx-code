@@ -40,6 +40,7 @@ import type {
 } from '../api/ecosystemClient';
 import { FileTechIcon } from './ui/FileTechIcon';
 import {
+  collectTurnArtifactIds,
   describeAntigravityStep,
   formatAgentError,
   formatDurationSeconds,
@@ -667,6 +668,7 @@ function ErrorNotice({
           <button
             type="button"
             onClick={onRetry}
+            title="Continue from where execution stopped"
             className="inline-flex shrink-0 items-center gap-1.5 rounded-[var(--sx-radius-sm)] border border-[var(--sx-border-strong)] bg-[var(--sx-panel)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--sx-text-primary)] transition-colors hover:bg-[var(--sx-hover)] whitespace-nowrap"
           >
             <RotateCcw className="h-3 w-3" aria-hidden="true" />
@@ -701,28 +703,6 @@ function ErrorNotice({
   );
 }
 
-const ARTIFACT_TOOL_NAMES = new Set([
-  'create_artifact',
-  'update_artifact',
-  'create_walkthrough',
-  'save_research_artifact',
-]);
-
-function extractArtifactIdFromMessage(msg: SessionMessage): string | null {
-  if (msg.role !== 'tool' || !msg.toolName || !ARTIFACT_TOOL_NAMES.has(msg.toolName)) return null;
-  const raw = msg.toolResult || msg.content;
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as { artifactId?: unknown; artifact?: { id?: unknown } };
-    if (typeof parsed.artifactId === 'string' && parsed.artifactId) return parsed.artifactId;
-    if (typeof parsed.artifact?.id === 'string' && parsed.artifact.id) return parsed.artifact.id;
-  } catch {
-    const m = /"artifactId"\s*:\s*"([^"]+)"/.exec(raw);
-    if (m?.[1]) return m[1];
-  }
-  return null;
-}
-
 export const ActivityStream: React.FC<ActivityStreamProps> = ({
   messages,
   pendingApprovals,
@@ -753,49 +733,37 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
 
   const artifactsById = useMemo(() => new Map(artifacts.map((a) => [a.id, a])), [artifacts]);
-  const inlineArtifactIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const msg of messages) {
-      const aid = extractArtifactIdFromMessage(msg);
-      if (aid && artifactsById.has(aid)) ids.add(aid);
-    }
-    return ids;
-  }, [messages, artifactsById]);
-  const unattachedArtifacts = useMemo(
-    () => artifacts.filter((a) => !inlineArtifactIds.has(a.id)),
-    [artifacts, inlineArtifactIds]
-  );
-
   const turns = useMemo(() => groupMessagesIntoTurns(messages), [messages]);
   const hasUserPrompt = useMemo(() => messages.some((m) => m.role === 'user'), [messages]);
 
-  // Also surface any awaiting-review artifact created in an earlier scrolled-off turn
-  // so follow-up turns like "continue" keep the active proposal immediately clickable.
-  const latestTurnArtifactIds = useMemo(() => {
-    const ids = new Set<string>();
-    const lastTurn = turns[turns.length - 1];
-    if (!lastTurn) return ids;
-    for (const msg of lastTurn.items) {
-      const aid = extractArtifactIdFromMessage(msg);
-      if (aid && artifactsById.has(aid)) ids.add(aid);
-    }
-    return ids;
-  }, [turns, artifactsById]);
-
-  const bottomArtifacts = useMemo(() => {
-    const list: ArtifactRecord[] = [...unattachedArtifacts];
-    const seen = new Set(list.map((a) => a.id));
-    if (turns.length > 1) {
-      for (const a of artifacts) {
-        if (seen.has(a.id) || latestTurnArtifactIds.has(a.id)) continue;
-        if (a.status === 'awaiting_review' || a.status === 'draft' || a.status === 'changes_requested') {
-          list.push(a);
-          seen.add(a.id);
-        }
+  const turnArtifactsByTurnId = useMemo(() => {
+    const map = new Map<string, ArtifactRecord[]>();
+    for (const turn of turns) {
+      const turnList: ArtifactRecord[] = [];
+      for (const aid of collectTurnArtifactIds(turn)) {
+        const art = artifactsById.get(aid);
+        if (art) turnList.push(art);
+      }
+      if (turnList.length > 0) {
+        map.set(turn.id, turnList);
       }
     }
-    return list;
-  }, [unattachedArtifacts, artifacts, latestTurnArtifactIds, turns.length]);
+    return map;
+  }, [turns, artifactsById]);
+
+  const attachedArtifactIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const list of turnArtifactsByTurnId.values()) {
+      for (const art of list) ids.add(art.id);
+    }
+    return ids;
+  }, [turnArtifactsByTurnId]);
+
+  // Only surface artifacts that aren't already anchored to a specific turn
+  const unattachedArtifacts = useMemo(
+    () => artifacts.filter((a) => !attachedArtifactIds.has(a.id)),
+    [artifacts, attachedArtifactIds]
+  );
 
   // Show only currently in-progress live file/tool activities so completed items don't duplicate persisted rows
   const activeFileOperations = useMemo(() => {
@@ -817,6 +785,11 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
       ((isRunning && streamingAnswer.active) ||
         (streamingAnswer.aborted && streamingAnswer.text.trim().length > 0))
   );
+
+  const hasLiveTail = Boolean(isRunning || showLiveStreamingAnswer);
+  const lastTurn = turns[turns.length - 1];
+  const deferredLastTurnArtifacts =
+    hasLiveTail && lastTurn ? (turnArtifactsByTurnId.get(lastTurn.id) ?? []) : [];
 
   const latestProgressSummary = liveProgress[liveProgress.length - 1]?.summary;
 
@@ -1012,29 +985,17 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
                         // Tool Execution Step
                         if (msg.role === 'tool') {
                           const isOpen = density === 'verbose' || Boolean(expandedTools[msg.id]);
-                          const artifactId = extractArtifactIdFromMessage(msg);
-                          const linkedArtifact = artifactId ? artifactsById.get(artifactId) : undefined;
                           return (
-                            <React.Fragment key={msg.id}>
-                              <AntigravityStepRow
-                                msg={msg}
-                                isOpen={isOpen}
-                                onToggle={() =>
-                                  setExpandedTools((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
-                                }
-                                onOpenFile={onOpenFile}
-                                onOpenReview={onOpenReview}
-                              />
-                              {linkedArtifact && onOpenArtifact && (
-                                <div className="py-1">
-                                  <ArtifactCard
-                                    artifact={linkedArtifact}
-                                    isActive={activeArtifactId === linkedArtifact.id}
-                                    onOpen={onOpenArtifact}
-                                  />
-                                </div>
-                              )}
-                            </React.Fragment>
+                            <AntigravityStepRow
+                              key={msg.id}
+                              msg={msg}
+                              isOpen={isOpen}
+                              onToggle={() =>
+                                setExpandedTools((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
+                              }
+                              onOpenFile={onOpenFile}
+                              onOpenReview={onOpenReview}
+                            />
                           );
                         }
 
@@ -1104,6 +1065,22 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
                       })}
                     </div>
                   )}
+
+                  {/* Artifacts generated or updated in this chat turn always sit at the very bottom of this turn */}
+                  {onOpenArtifact &&
+                    !(isLastTurn && hasLiveTail) &&
+                    (turnArtifactsByTurnId.get(turn.id)?.length ?? 0) > 0 && (
+                      <div data-testid="turn-artifacts" className="space-y-2 pt-1">
+                        {(turnArtifactsByTurnId.get(turn.id) ?? []).map((artifact) => (
+                          <ArtifactCard
+                            key={artifact.id}
+                            artifact={artifact}
+                            isActive={activeArtifactId === artifact.id}
+                            onOpen={onOpenArtifact}
+                          />
+                        ))}
+                      </div>
+                    )}
                 </section>
               );
             })}
@@ -1240,10 +1217,24 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({
               </div>
             )}
 
-            {/* Unattached or awaiting-review artifacts from earlier turns kept easy to open */}
-            {bottomArtifacts.length > 0 && onOpenArtifact && (
+            {/* Active turn's generated artifacts stay at the very bottom below the live streaming response */}
+            {deferredLastTurnArtifacts.length > 0 && onOpenArtifact && (
+              <div data-testid="turn-artifacts" className="space-y-2 pt-1">
+                {deferredLastTurnArtifacts.map((artifact) => (
+                  <ArtifactCard
+                    key={artifact.id}
+                    artifact={artifact}
+                    isActive={activeArtifactId === artifact.id}
+                    onOpen={onOpenArtifact}
+                  />
+                ))}
+              </div>
+            )}
+
+            {/* Unattached artifacts (not referenced by any turn tool message) */}
+            {unattachedArtifacts.length > 0 && onOpenArtifact && (
               <div className="space-y-2 pt-1">
-                {bottomArtifacts.map((artifact) => (
+                {unattachedArtifacts.map((artifact) => (
                   <ArtifactCard
                     key={artifact.id}
                     artifact={artifact}

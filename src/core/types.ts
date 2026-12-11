@@ -94,6 +94,7 @@ export interface ProviderConfig {
 
 export interface ProviderWithStatus extends ProviderConfig {
   credentialConfigured: boolean;
+  maskedCredential?: string | null;
   models: ModelDefinition[];
 }
 
@@ -114,6 +115,12 @@ export interface RoutingDecision {
   mode: RoutingMode;
   role: AgentRole;
   fallbackChain: string[];
+}
+
+export const NO_PROJECT_WORKSPACE_ID = 'proj_no_project_scratchpad';
+
+export function isNoProjectId(projectId: string | null | undefined): boolean {
+  return projectId === NO_PROJECT_WORKSPACE_ID;
 }
 
 export type ProjectWorkspaceType =
